@@ -1,6 +1,6 @@
 // LayoutSwap — fix text typed with the wrong keyboard layout, for any pair of languages.
 //
-// Type without switching languages, press the shortcut (⌘R by default), and the text is
+// Type without switching languages, press the shortcut (⌥⌘R by default), and the text is
 // re-typed as if the other keyboard had been active; the keyboard then switches too.
 //
 //  • Just typed it?  The app deletes what you typed (Backspace) and types the fix.
@@ -89,10 +89,6 @@ func enabledLayouts(includeAllInstalled: Bool = false) -> [Layout] {
     return list.compactMap { Layout($0) }.filter { seen.insert($0.id).inserted }
 }
 
-func currentLayoutID() -> String? {
-    prop(TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue(), kTISPropertyInputSourceID)
-}
-
 // MARK: - Conversion between two layouts
 
 struct Converter {
@@ -148,8 +144,8 @@ struct Converter {
 
 struct Shortcut { let title: String; let keyCode: Int64; let flags: CGEventFlags }
 let shortcuts: [Shortcut] = [
-    Shortcut(title: "⌘R", keyCode: 15, flags: [.maskCommand]),
-    Shortcut(title: "⌥⌘R", keyCode: 15, flags: [.maskCommand, .maskAlternate]),
+    Shortcut(title: "⌥⌘R", keyCode: 15, flags: [.maskCommand, .maskAlternate]),   // default
+    Shortcut(title: "⌘R", keyCode: 15, flags: [.maskCommand]),                     // note: replaces browser Reload
     Shortcut(title: "⇧⌘R", keyCode: 15, flags: [.maskCommand, .maskShift]),
     Shortcut(title: "⌃⌘R", keyCode: 15, flags: [.maskCommand, .maskControl]),
 ]
@@ -225,6 +221,21 @@ func selectionLength() -> Int? {
     return range.length
 }
 
+/// Snapshot of the keyboard state, taken on the main thread.
+struct KeyboardContext {
+    let current: TISInputSource
+    let currentID: String?
+    let currentIsAscii: Bool
+    let latin: TISInputSource
+    init() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        current = TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue()
+        currentID = prop(current, kTISPropertyInputSourceID)
+        currentIsAscii = prop(current, kTISPropertyInputSourceIsASCIICapable) ?? true
+        latin = TISCopyCurrentASCIICapableKeyboardLayoutInputSource().takeRetainedValue()
+    }
+}
+
 let terminalApps: Set<String> = ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty",
                                  "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm", "co.zeit.hyper"]
 
@@ -253,6 +264,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.autosaveName = "LayoutSwapMenu"        // keeps the position if you ⌘-drag the icon
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
@@ -267,9 +279,50 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if !defaults.bool(forKey: Key.welcomed) { showWelcome() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.checkIconVisible() }
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
         startKeyRecorder()
+    }
+
+    /// Opening the app again while it runs (Finder, Spotlight, Launchpad) shows its menu at the
+    /// mouse pointer, so it is reachable even when the menu bar icon is hidden.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMenuAtPointer()
+        return false
+    }
+
+    func showMenuAtPointer() {
+        guard let menu = statusItem.menu else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        menuNeedsUpdate(menu)
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    /// On Macs with a camera notch, a crowded menu bar hides the leftmost icons behind it.
+    func checkIconVisible() {
+        guard let frame = statusItem.button?.window?.frame,
+              let screen = statusItem.button?.window?.screen ?? NSScreen.main,
+              let right = screen.auxiliaryTopRightArea else { return }        // no notch: always visible
+        let hidden = frame.minX < right.minX
+        log("menu bar icon: \(hidden ? "hidden behind the notch" : "visible")")
+        guard hidden, !defaults.bool(forKey: "notchTipShown") else { return }
+        defaults.set(true, forKey: "notchTipShown")
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "The \(appName) icon is hidden behind the camera notch"
+        alert.informativeText = """
+        Your menu bar is full, so macOS hides some icons behind the camera. \(appName) still works.
+
+        To open its menu, open \(appName) again from Applications or Spotlight — the menu appears \
+        next to your pointer.
+
+        To make the icon visible, quit a menu bar app you don't need, or hold ⌘ and drag icons \
+        to rearrange them.
+        """
+        alert.addButton(withTitle: "Show Menu Now")
+        alert.addButton(withTitle: "OK")
+        if alert.runModal() == .alertFirstButtonReturn { showMenuAtPointer() }
     }
 
     // MARK: Layouts
@@ -416,6 +469,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         3.  Press \(shortcut.title) right after typing, or select text first. Press it again to undo.
 
         Works in any app, including Terminal and SSH sessions.
+        Can't see the icon? Open \(appName) again from Applications and its menu appears next to the pointer.
         """
         alert.addButton(withTitle: "Got It")
         let firstRun = !defaults.bool(forKey: Key.welcomed)
@@ -507,12 +561,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let conv = converter else { NSSound.beep(); return }
         busy = true
         let recent = String(typed)
+        // Text Input Source APIs must be called on the main thread (macOS 15 kills the app otherwise).
+        let ctx = KeyboardContext()
         let inTerminal = terminalApps.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
         queue.async { [self] in
             defer { DispatchQueue.main.async { self.busy = false } }
-            if !recent.isEmpty { retype(recent, conv) }
+            if !recent.isEmpty { retype(recent, conv, ctx) }
             else if inTerminal { log("terminal: nothing typed since last Enter/click"); NSSound.beep() }
-            else { convertSelection(conv) }
+            else { convertSelection(conv, ctx) }
         }
     }
 
@@ -521,8 +577,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Delete what was just typed and type it again in the other language (works everywhere).
-    func retype(_ recent: String, _ conv: Converter) {
-        guard let (converted, target) = conv.convert(recent, current: currentLayoutID()) else {
+    func retype(_ recent: String, _ conv: Converter, _ ctx: KeyboardContext) {
+        guard let (converted, target) = conv.convert(recent, current: ctx.currentID) else {
             log("retype: nothing to convert"); NSSound.beep(); return
         }
         waitForModifiersReleased()
@@ -534,21 +590,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Nothing typed recently: convert the selection, or the line up to the cursor.
-    func convertSelection(_ conv: Converter) {
+    func convertSelection(_ conv: Converter, _ ctx: KeyboardContext) {
         let pb = NSPasteboard.general
         let saved = snapshot(pb)
         func restoreClipboard() { pb.clearContents(); if !saved.isEmpty { pb.writeObjects(saved) } }
 
         // ⌘C / ⌘V are only recognised reliably under a Latin layout: switch to one for a moment.
-        let originalID = currentLayoutID()
-        let original = TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue()
-        let wasAscii: Bool = prop(original, kTISPropertyInputSourceIsASCIICapable) ?? true
+        let wasAscii = ctx.currentIsAscii
         if !wasAscii {
-            let latin = TISCopyCurrentASCIICapableKeyboardLayoutInputSource().takeRetainedValue()
-            DispatchQueue.main.sync { _ = TISSelectInputSource(latin) }
+            DispatchQueue.main.sync { _ = TISSelectInputSource(ctx.latin) }
             usleep(60_000)
         }
-        func restoreLayout() { if !wasAscii { DispatchQueue.main.async { _ = TISSelectInputSource(original) } } }
+        func restoreLayout() { if !wasAscii { DispatchQueue.main.async { _ = TISSelectInputSource(ctx.current) } } }
 
         var selectedByUs = false
         var text: String? = selectionLength() == 0 ? nil : copySelection(pb)
@@ -560,7 +613,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         log("selection: selectedByUs=\(selectedByUs) copied=\(text?.count ?? -1)")
         guard let copied = text, !copied.isEmpty,
-              let (converted, target) = conv.convert(copied, current: originalID) else {
+              let (converted, target) = conv.convert(copied, current: ctx.currentID) else {
             if selectedByUs, let t = text, !t.isEmpty { press(kRight) }
             restoreClipboard(); restoreLayout(); NSSound.beep(); return
         }

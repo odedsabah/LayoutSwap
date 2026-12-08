@@ -28,9 +28,10 @@ swiftc $VFS make_icon.swift -o build/tmp/make_icon
 build/tmp/make_icon build/tmp/AppIcon.iconset
 iconutil -c icns build/tmp/AppIcon.iconset -o $APP/Contents/Resources/AppIcon.icns
 
-# Ad-hoc signature whose requirement is the bundle id only, so the Accessibility
-# permission survives updates.
-codesign --force -s - --identifier $ID -r="designated => identifier \"$ID\"" $APP
+# Ad-hoc signature with the default (code-hash) requirement. A looser requirement would let
+# any app using this bundle id inherit LayoutSwap's Accessibility permission, so after each
+# update macOS asks for the permission again. Sign with a Developer ID to avoid that.
+codesign --force -s - --identifier $ID $APP
 echo "Built $APP"
 
 case "$1" in

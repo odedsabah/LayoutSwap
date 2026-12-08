@@ -15,17 +15,19 @@ Click the ⇄ icon in the menu bar (for example "EN⇄HE"):
   • First Language / Second Language — any keyboard you've added.
   • Need another language? "Add Keyboard Languages…" opens
     System Settings › Keyboard › Input Sources.
-  • Shortcut — ⌘R by default; ⌥⌘R, ⇧⌘R or ⌃⌘R if ⌘R clashes with an app.
+  • Shortcut — ⌥⌘R by default; ⌘R, ⇧⌘R or ⌃⌘R are also available.
 
 USE
-  • Typed in the wrong language? Press ⌘R. The text is re-typed in the
+  • Typed in the wrong language? Press ⌥⌘R. The text is re-typed in the
     other language and your keyboard switches.
-  • Press ⌘R again to undo.
-  • For older text: select it first, then press ⌘R.
+  • Press ⌥⌘R again to undo.
+  • For older text: select it first, then press ⌥⌘R.
   • Works in every app, including Terminal and SSH sessions.
 
-Note: ⌘R normally reloads pages in browsers. While LayoutSwap is running,
-⌘R converts text instead. Pick another shortcut in the menu to keep Reload.
+Note: if you switch the shortcut to ⌘R, it converts text instead of
+reloading pages in your browser while LayoutSwap is running.
+
+After updating LayoutSwap, allow Accessibility access again.
 
 UNINSTALL
 Quit LayoutSwap from its menu and move it from Applications to the Trash.

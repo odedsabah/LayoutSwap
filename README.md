@@ -1,18 +1,18 @@
 # LayoutSwap
 
-**Typed a whole sentence with the wrong keyboard language? Press ⌘R.**
+**Typed a whole sentence with the wrong keyboard language? Press ⌥⌘R.**
 
 LayoutSwap is a tiny macOS menu-bar app that fixes text typed with the wrong keyboard layout,
 for **any pair of languages** — English ⇄ Hebrew, English ⇄ Russian, Arabic, Greek, Ukrainian,
 Russian ⇄ Hebrew, and every other keyboard layout macOS has.
 
 ```
-akuo nv bang      ⌘R →   שלום מה נשמע
-ghbdtn rfr ltkf   ⌘R →   привет как дела
+akuo nv bang      ⌥⌘R →   שלום מה נשמע
+ghbdtn rfr ltkf   ⌥⌘R →   привет как дела
 ```
 
 It re-types the text as if the right keyboard had been active, then switches your keyboard
-so you can keep typing. Press ⌘R again to undo.
+so you can keep typing. Press ⌥⌘R again to undo.
 
 ## Features
 
@@ -22,7 +22,7 @@ so you can keep typing. Press ⌘R again to undo.
   it deletes what you just typed and types the fix, so it doesn't need to select anything.
 - **Older text:** select it and press the shortcut.
 - **Automatic direction.** It detects which language the text was typed in.
-- **Choose the shortcut:** ⌘R, ⌥⌘R, ⇧⌘R or ⌃⌘R.
+- **Choose the shortcut:** ⌥⌘R (default), ⌘R, ⇧⌘R or ⌃⌘R.
 - Universal app (Apple Silicon + Intel), macOS 13 or later. No network access, no tracking.
 
 ## Install
@@ -34,16 +34,21 @@ so you can keep typing. Press ⌘R again to undo.
    **Open Anyway** next to LayoutSwap, and confirm.
 4. Allow **Accessibility** access when asked
    (System Settings › Privacy & Security › Accessibility › LayoutSwap). LayoutSwap needs it to
-   read the keys you type and re-type the text.
+   read the keys you type and re-type the text. After updating LayoutSwap, macOS asks for this
+   permission again (the app is not signed with an Apple Developer ID).
 5. Click the `⇄` icon in the menu bar and choose your two languages.
 
-> ⌘R normally reloads pages in browsers. While LayoutSwap runs, ⌘R converts text instead.
-> Choose another shortcut from the menu if you want to keep Reload.
+> The default shortcut is ⌥⌘R so that ⌘R keeps reloading pages in your browser.
+> If you pick ⌘R from the menu, it converts text instead of reloading while LayoutSwap runs.
+
+> **Can't see the icon?** On Macs with a camera notch, a full menu bar hides icons behind the
+> camera. Open LayoutSwap again from Applications or Spotlight and its menu appears next to
+> your pointer.
 
 ## How it works
 
 - **Right after typing:** LayoutSwap remembers the keys typed since your last click, Enter,
-  arrow key or shortcut. On ⌘R it sends Backspace for each of them and types the converted text.
+  arrow key or shortcut. On the shortcut it sends Backspace for each of them and types the converted text.
 - **Nothing typed recently:** it copies the selection (or the line up to the cursor), converts
   it, pastes it back, and restores your clipboard.
 - The character mapping is read from your installed keyboard layouts (`UCKeyTranslate`), so it
