@@ -305,20 +305,22 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
               let screen = statusItem.button?.window?.screen ?? NSScreen.main,
               let right = screen.auxiliaryTopRightArea else { return }        // no notch: always visible
         let hidden = frame.minX < right.minX
-        log("menu bar icon: \(hidden ? "hidden behind the notch" : "visible")")
+        log("menu bar icon: \(hidden ? "hidden (notch or menu bar manager)" : "visible")")
         guard hidden, !defaults.bool(forKey: "notchTipShown") else { return }
         defaults.set(true, forKey: "notchTipShown")
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "The \(appName) icon is hidden behind the camera notch"
+        alert.messageText = "The \(appName) icon is hidden in the menu bar"
         alert.informativeText = """
-        Your menu bar is full, so macOS hides some icons behind the camera. \(appName) still works.
+        Either the menu bar is full and macOS hides icons behind the camera, or a menu bar \
+        organizer (such as Bartender, Ice, Hidden Bar or Vorssaint) put new icons in its hidden \
+        section. \(appName) still works.
 
         To open its menu, open \(appName) again from Applications or Spotlight — the menu appears \
         next to your pointer.
 
-        To make the icon visible, quit a menu bar app you don't need, or hold ⌘ and drag icons \
-        to rearrange them.
+        To make the icon visible, show your organizer's hidden icons and hold ⌘ while dragging \
+        \(appName) next to the icons you can see, or quit a menu bar app you don't need.
         """
         alert.addButton(withTitle: "Show Menu Now")
         alert.addButton(withTitle: "OK")

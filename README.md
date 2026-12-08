@@ -41,9 +41,9 @@ so you can keep typing. Press ⌥⌘R again to undo.
 > The default shortcut is ⌥⌘R so that ⌘R keeps reloading pages in your browser.
 > If you pick ⌘R from the menu, it converts text instead of reloading while LayoutSwap runs.
 
-> **Can't see the icon?** On Macs with a camera notch, a full menu bar hides icons behind the
-> camera. Open LayoutSwap again from Applications or Spotlight and its menu appears next to
-> your pointer.
+> **Can't see the icon?** A full menu bar hides icons behind the camera notch, and menu bar
+> organizers (Bartender, Ice, Hidden Bar…) put new icons in their hidden section. Open
+> LayoutSwap again from Applications or Spotlight and its menu appears next to your pointer.
 
 ## How it works
 
