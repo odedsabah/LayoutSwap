@@ -9,7 +9,7 @@
 //                    the shortcut: it is copied, converted and pasted back.
 //
 // A second shortcut (⌥⌘T by default) translates the same text between the two languages,
-// using the AI provider, API key and model the user picks in Translation Settings.
+// using the AI provider, API key and model the user picks in Settings › Translation.
 
 import Cocoa
 import Carbon
@@ -253,6 +253,13 @@ struct Shortcut: Equatable {
     static let specialKeys: [Int64: String] = [49: "Space", 36: "↩", 76: "⌤", 48: "⇥", 51: "⌫", 117: "⌦", 53: "⎋",
         123: "←", 124: "→", 125: "↓", 126: "↑", 115: "↖", 119: "↘", 116: "⇞", 121: "⇟", 50: "`"]
 
+    /// The plain character on this key in the Latin layout ("r"), if it has one. Main thread only.
+    var character: Character? {
+        let latin = TISCopyCurrentASCIICapableKeyboardLayoutInputSource().takeRetainedValue()
+        guard let data: CFData = prop(latin, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        return translate(data, keyCode: UInt16(keyCode), shift: false)
+    }
+
     /// e.g. "⌥⌘R", "⌃⇧Space", "F13". Must be called on the main thread.
     var title: String {
         var t = ""
@@ -261,9 +268,7 @@ struct Shortcut: Equatable {
         if flags.contains(.maskShift) { t += "⇧" }
         if flags.contains(.maskCommand) { t += "⌘" }
         if let n = Shortcut.functionKeys[keyCode] ?? Shortcut.specialKeys[keyCode] { return t + n }
-        let latin = TISCopyCurrentASCIICapableKeyboardLayoutInputSource().takeRetainedValue()
-        if let data: CFData = prop(latin, kTISPropertyUnicodeKeyLayoutData),
-           let c = translate(data, keyCode: UInt16(keyCode), shift: false) { return t + String(c).uppercased() }
+        if let c = character { return t + String(c).uppercased() }
         return t + "key \(keyCode)"
     }
 
@@ -377,7 +382,8 @@ func copySelection(_ pb: NSPasteboard) -> String? {
 /// Chrome and Electron apps (Slack, WhatsApp, VS Code…) share their text with Accessibility only when asked.
 var askedForAccessibility = Set<pid_t>()
 func enableAppAccessibility() {
-    guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, !askedForAccessibility.contains(pid) else { return }
+    guard let pid = debugTargetPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier,
+          !askedForAccessibility.contains(pid) else { return }
     askedForAccessibility.insert(pid)
     let appEl = AXUIElementCreateApplication(pid)
     AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -607,16 +613,18 @@ enum Keychain {
     static func base(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
     }
+    /// May wait on a macOS password prompt (after an update), so never call it on the main thread.
+    /// The lock guards only the cache: Save and Remove must not wait behind that prompt.
     static func get(_ account: String) -> String? {
-        lock.lock(); defer { lock.unlock() }
-        if let k = cache[account] { return k }
+        lock.lock(); let cached = cache[account]; lock.unlock()
+        if let cached { return cached }
         var q = base(account)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data,
               let k = String(data: d, encoding: .utf8) else { return nil }
-        cache[account] = k
+        lock.lock(); cache[account] = k; lock.unlock()
         return k
     }
     /// Whether a key is saved — without reading it, so macOS never asks for the Keychain password here.
@@ -674,8 +682,8 @@ func apiErrorMessage(_ status: Int, _ json: [String: Any]) -> String {
     else if let e = json["error"] as? String { msg = e }
     else if let arr = json["error"] as? [[String: Any]], let m = arr.first?["message"] as? String { msg = m }
     switch status {
-    case 401, 403: return "The API key was rejected (\(status)). Check it in Translation Settings.\n\(msg)"
-    case 404: return "Model or address not found (404). Check the model name in Translation Settings.\n\(msg)"
+    case 401, 403: return "The API key was rejected (\(status)). Check it in Settings › Translation.\n\(msg)"
+    case 404: return "Model or address not found (404). Check the model name in Settings › Translation.\n\(msg)"
     case 429: return "Rate limit or quota reached (429). Wait a moment, or check your plan with the provider.\n\(msg)"
     default: return "The provider returned an error (\(status)).\n\(msg)"
     }
@@ -782,9 +790,9 @@ func translate(_ text: String, into target: String, orElse other: String,
         }
     }
     guard let url, url.scheme?.hasPrefix("http") == true else {
-        return .failure(TranslateError(message: "The provider address is not valid. Check it in Translation Settings."))
+        return .failure(TranslateError(message: "The provider address is not valid. Check it in Settings › Translation."))
     }
-    guard !model.isEmpty else { return .failure(TranslateError(message: "Choose a model in Translation Settings.")) }
+    guard !model.isEmpty else { return .failure(TranslateError(message: "Choose a model in Settings › Translation.")) }
 
     var res = postJSON(url, headers, fast)
     // A model that doesn't accept the speed setting: ask again without it.
@@ -797,267 +805,6 @@ func translate(_ text: String, into target: String, orElse other: String,
     case .success(let (status, json)):
         guard (200..<300).contains(status) else { return .failure(TranslateError(message: apiErrorMessage(status, json))) }
         return parse(json).map(extractTranslation)
-    }
-}
-
-/// A small floating window next to the mouse that shows a translation of selected text.
-final class TranslationPopup: NSPanel {
-    private let header = NSTextField(labelWithString: "")
-    private let body = NSTextField(wrappingLabelWithString: "")
-    private let buttons = NSStackView()
-    private let spinner = NSProgressIndicator()
-    private var stack: NSStackView!
-    private var stackPins: [NSLayoutConstraint] = []
-    private var outsideClick: Any?
-    private var result = ""
-    var onReplace: ((String) -> Void)?
-    var onSettings: (() -> Void)?
-
-    override var canBecomeKey: Bool { true }
-
-    init() {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 300, height: 80),
-                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        isFloatingPanel = true
-        level = .popUpMenu
-        hidesOnDeactivate = false
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let bg = NSVisualEffectView()
-        bg.material = .popover
-        bg.state = .active
-        bg.wantsLayer = true
-        bg.layer?.cornerRadius = 10
-        bg.layer?.masksToBounds = true
-        header.font = .systemFont(ofSize: 11, weight: .medium)
-        header.textColor = .secondaryLabelColor
-        body.font = .systemFont(ofSize: 15)
-        body.isSelectable = true
-        body.preferredMaxLayoutWidth = 400
-        buttons.orientation = .horizontal
-        buttons.spacing = 8
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.isDisplayedWhenStopped = false
-        spinner.translatesAutoresizingMaskIntoConstraints = false
-        let stack = NSStackView(views: [header, body, buttons])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        self.stack = stack
-        bg.addSubview(stack)
-        bg.addSubview(spinner)
-        NSLayoutConstraint.activate([spinner.centerXAnchor.constraint(equalTo: bg.centerXAnchor),
-                                     spinner.centerYAnchor.constraint(equalTo: bg.centerYAnchor)])
-        stackPins = [stack.leadingAnchor.constraint(equalTo: bg.leadingAnchor),
-                     stack.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
-                     stack.topAnchor.constraint(equalTo: bg.topAnchor),
-                     stack.bottomAnchor.constraint(equalTo: bg.bottomAnchor)]
-        NSLayoutConstraint.activate(stackPins + [body.widthAnchor.constraint(lessThanOrEqualToConstant: 400)])
-        contentView = bg
-    }
-
-    private func button(_ title: String, _ action: Selector, key: String = "") -> NSButton {
-        let b = NSButton(title: title, target: self, action: action)
-        b.bezelStyle = .rounded
-        b.controlSize = .small
-        b.keyEquivalent = key
-        return b
-    }
-
-    private func layout(at point: NSPoint?) {
-        stack.layoutSubtreeIfNeeded()
-        var size = stack.fittingSize
-        let widest = [header, body, buttons].filter { !$0.isHidden }.map { $0.fittingSize.width }.max() ?? 0
-        size.width = max(size.width, widest + stack.edgeInsets.left + stack.edgeInsets.right)
-        var origin = frame.origin
-        if let point {
-            origin = NSPoint(x: point.x - 20, y: point.y - size.height - 18)
-            let screen = NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) } ?? NSScreen.main
-            if let vis = screen?.visibleFrame {
-                if origin.y < vis.minY { origin.y = point.y + 18 }                       // no room below: show above
-                origin.x = min(max(origin.x, vis.minX + 8), vis.maxX - size.width - 8)
-                origin.y = min(max(origin.y, vis.minY + 8), vis.maxY - size.height - 8)
-            }
-        } else {
-            origin.y += frame.height - size.height                                       // grow downwards
-            if let vis = (screen ?? NSScreen.main)?.visibleFrame {
-                origin.x = min(max(origin.x, vis.minX + 8), vis.maxX - size.width - 8)
-                origin.y = max(origin.y, vis.minY + 8)
-            }
-        }
-        setFrame(NSRect(origin: origin, size: size), display: true)
-    }
-
-    func showLoading(at point: NSPoint) {
-        stack.isHidden = true
-        NSLayoutConstraint.deactivate(stackPins)                // let the window shrink to the spinner
-        spinner.isHidden = false
-        spinner.startAnimation(nil)
-        // Just the spinner in a small square, below and right of the pointer.
-        setFrame(NSRect(x: point.x + 8, y: point.y - 48, width: 36, height: 36), display: true)
-        orderFrontRegardless()
-        outsideClick = outsideClick ?? NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.dismiss()
-        }
-    }
-
-    func showResult(_ text: String, header title: String, canReplace: Bool) {
-        result = text
-        stopSpinner()
-        header.stringValue = title
-        body.stringValue = text
-        body.textColor = .labelColor
-        // Hebrew / Arabic results read right to left.
-        let firstLetter = text.unicodeScalars.first { CharacterSet.letters.contains($0) }
-        let rtl = firstLetter.map { (0x0590...0x08FF).contains($0.value) || (0xFB1D...0xFDFF).contains($0.value) } ?? false
-        body.alignment = rtl ? .right : .left
-        body.baseWritingDirection = rtl ? .rightToLeft : .leftToRight
-        body.isHidden = false
-        var views = [button("Copy", #selector(copyResult), key: "\r")]
-        if canReplace { views.append(button("Replace", #selector(replaceResult))) }
-        views.append(button("Close", #selector(closeClicked)))
-        buttons.setViews(views, in: .leading)
-        layout(at: nil)
-        makeKey()
-    }
-
-    func showError(_ message: String) {
-        stopSpinner()
-        header.stringValue = "Translation didn't work"
-        body.stringValue = message
-        body.textColor = .systemRed
-        body.isHidden = false
-        buttons.setViews([button("Translation Settings…", #selector(settingsClicked)),
-                          button("Close", #selector(closeClicked))], in: .leading)
-        layout(at: nil)
-        makeKey()
-    }
-
-    private func stopSpinner() {
-        spinner.stopAnimation(nil)
-        spinner.isHidden = true
-        stack.isHidden = false
-        NSLayoutConstraint.activate(stackPins)
-    }
-
-    func dismiss() {
-        if let m = outsideClick { NSEvent.removeMonitor(m); outsideClick = nil }
-        orderOut(nil)
-    }
-
-    override func cancelOperation(_ sender: Any?) { dismiss() }                            // Esc
-
-    @objc private func copyResult() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(result, forType: .string)
-        log("popup: copied translation")
-        dismiss()
-    }
-    @objc private func replaceResult() { dismiss(); onReplace?(result) }
-    @objc private func closeClicked() { dismiss() }
-    @objc private func settingsClicked() { dismiss(); onSettings?() }
-}
-
-/// Settings window contents: provider, API key, model (with fast picks) and, for "Other", the address.
-final class TranslationSettingsView: NSObject, NSComboBoxDelegate {
-    let view = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 262))
-    let providerPopup = NSPopUpButton(frame: NSRect(x: 85, y: 232, width: 250, height: 26))
-    let keyField = NSSecureTextField(frame: NSRect(x: 85, y: 198, width: 250, height: 22))
-    let keyButton = NSButton(title: "Get a Key…", target: nil, action: nil)
-    let modelBox = NSComboBox(frame: NSRect(x: 85, y: 162, width: 250, height: 26))
-    let hint = NSTextField(wrappingLabelWithString: "")
-    let urlField = NSTextField(frame: NSRect(x: 85, y: 64, width: 355, height: 22))
-    let note = NSTextField(wrappingLabelWithString: "")
-    private(set) var provider = Provider.current
-    /// Keys and models typed for each provider while the window is open (saved only on Save).
-    var keys: [Provider: String] = [:]
-    var models: [Provider: String] = [:]
-
-    override init() {
-        super.init()
-        func label(_ s: String, _ y: CGFloat) {
-            let l = NSTextField(labelWithString: s)
-            l.frame = NSRect(x: 0, y: y, width: 80, height: 20)
-            l.alignment = .right
-            view.addSubview(l)
-        }
-        label("Provider:", 235); label("API key:", 199); label("Model:", 166); label("Address:", 65)
-        for p in Provider.allCases { providerPopup.addItem(withTitle: p.title) }
-        providerPopup.target = self
-        providerPopup.action = #selector(providerChanged)
-        keyButton.frame = NSRect(x: 340, y: 194, width: 100, height: 28)
-        keyButton.bezelStyle = .rounded
-        keyButton.target = self
-        keyButton.action = #selector(openKeyPage)
-        modelBox.completes = false
-        modelBox.numberOfVisibleItems = 8
-        hint.frame = NSRect(x: 85, y: 96, width: 355, height: 60)
-        hint.font = .systemFont(ofSize: 11)
-        hint.textColor = .secondaryLabelColor
-        urlField.placeholderString = "https://openrouter.ai/api/v1"
-        urlField.stringValue = Provider.customBaseURL
-        note.frame = NSRect(x: 0, y: 0, width: 440, height: 52)
-        note.font = .systemFont(ofSize: 11)
-        note.textColor = .secondaryLabelColor
-        note.stringValue = "Your key is stored in the macOS Keychain. Text is sent to the provider only when you press "
-            + "the Translate shortcut, and the provider's pricing and privacy terms apply."
-        for v in [providerPopup, keyField, keyButton, modelBox, hint, urlField, note] as [NSView] { view.addSubview(v) }
-        show(provider)
-    }
-
-    private func stash() {
-        if !keyField.stringValue.isEmpty { keys[provider] = keyField.stringValue }
-        models[provider] = modelBox.stringValue.trimmingCharacters(in: .whitespaces)
-    }
-
-    private func show(_ p: Provider) {
-        provider = p
-        providerPopup.selectItem(at: Provider.allCases.firstIndex(of: p) ?? 0)
-        keyField.stringValue = keys[p] ?? ""
-        let saved = Keychain.has(p.rawValue)
-        keyField.placeholderString = saved ? "Saved ✓ — type a new key to replace it"
-            : (p == .custom ? "Paste your key (leave empty if none is needed)" : "Paste your API key")
-        modelBox.removeAllItems()
-        modelBox.addItems(withObjectValues: p.models)
-        modelBox.stringValue = models[p] ?? p.model
-        modelBox.placeholderString = p == .custom ? "e.g. meta-llama/llama-4-scout" : p.defaultModel
-        hint.stringValue = p.hint
-        keyButton.isEnabled = p.keyURL != nil
-        urlField.isEnabled = p == .custom
-    }
-
-    @objc func providerChanged() {
-        stash()
-        show(Provider.allCases[providerPopup.indexOfSelectedItem])
-    }
-
-    @objc func openKeyPage() { if let u = provider.keyURL { NSWorkspace.shared.open(u) } }
-
-    /// Saves what the user entered. Returns false (with a reason) if something essential is missing.
-    func save() -> String? {
-        stash()
-        for (p, k) in keys {
-            let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !key.isEmpty && !Keychain.set(key, p.rawValue) { return "Couldn't save the \(p.title) key in the Keychain." }
-        }
-        for (p, m) in models { p.model = m }
-        Provider.current = provider
-        Provider.customBaseURL = urlField.stringValue.trimmingCharacters(in: .whitespaces)
-        log("translation settings: provider=\(provider.rawValue) model=\(provider.model) key=\(Keychain.has(provider.rawValue) ? "saved" : "none")")
-        if provider != .custom && !Keychain.has(provider.rawValue) { return "Paste your \(provider.title) API key." }
-        return nil
-    }
-
-    func removeKey() {
-        Keychain.delete(provider.rawValue)
-        keys[provider] = nil
-        show(provider)
-        log("translation settings: removed \(provider.rawValue) key")
     }
 }
 
@@ -1083,11 +830,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var undo: (before: [Character], after: [Character])?
     /// Whether the app in front is a terminal (there Enter runs the line, so typing starts over).
     var frontIsTerminal = false
-    lazy var popup: TranslationPopup = {
-        let p = TranslationPopup()
-        p.onSettings = { [weak self] in self?.showTranslationSettings() }
-        return p
-    }()
+    var signalSources: [DispatchSourceSignal] = []
+    /// The Settings and Welcome windows.
+    let windows = Windows()
+    var recordMonitor: Any?
+    var askedForAccess = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
         // New menu bar icons go to the far left, where a full menu bar or an organizer app hides them.
@@ -1112,12 +859,46 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.frontIsTerminal = terminalApps.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
         }
 
-        if !defaults.bool(forKey: Key.welcomed) { showWelcome() }
+        #if DEBUG
+        installTestTriggers()
+        #endif
+        installEditKeys()
+        wireWindows()
+        // Started by the user (not at login, not restarted by an update)? Then show a window, as any app would.
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let atLogin = event?.eventID == kAEOpenApplication
+            && event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        let quiet = atLogin || CommandLine.arguments.contains("--quiet")
+        log("launch: \(atLogin ? "at login" : quiet ? "quiet" : "by the user")")
+        if !defaults.bool(forKey: Key.welcomed) {
+            windows.model.firstRun = true
+            showWelcome()                            // its first step asks for Accessibility access
+        } else {
+            askForAccessibility()
+            if !quiet { showSettings() }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.checkIconVisible() }
-        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(opts)
         startKeyRecorder()
+        Updater.shared.start()
     }
+
+    #if DEBUG
+    /// Test builds only, and off unless `defaults write app.layoutswap.LayoutSwap debugSignals -bool true`:
+    /// `kill -USR1 <pid>` acts like the Convert shortcut, `kill -USR2 <pid>` like the Translate shortcut.
+    func installTestTriggers() {
+        guard defaults.bool(forKey: "debugSignals") else { return }
+        for (sig, isTranslate) in [(SIGUSR1, false), (SIGUSR2, true)] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { [weak self] in
+                if isTranslate { self?.triggerTranslate(source: "signal") } else { self?.trigger(source: "signal") }
+            }
+            src.resume()
+            signalSources.append(src)
+        }
+        log("test triggers: on")
+    }
+    #endif
 
     /// Without an Edit menu, ⌘V / ⌘C / ⌘A / ⌘Z don't work in text fields (the API key field).
     func installEditMenu() {
@@ -1135,22 +916,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.mainMenu = main
     }
 
-    /// Opening the app again while it runs (Finder, Spotlight, Launchpad) shows its menu at the
-    /// mouse pointer, so it is reachable even when the menu bar icon is hidden.
+    /// Opening the app again while it runs (Finder, Spotlight, Launchpad) opens its Settings window,
+    /// so everything is reachable even when the menu bar icon is hidden.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showMenuAtPointer()
+        showSettings()
         return false
-    }
-
-    func showMenuAtPointer() {
-        guard let menu = statusItem.menu else { return }
-        NSApp.activate(ignoringOtherApps: true)
-        menuNeedsUpdate(menu)
-        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
 
     /// On Macs with a camera notch, a crowded menu bar hides the leftmost icons behind it.
     func checkIconVisible() {
+        if windows.welcomeVisible {                  // one thing at a time: wait until the welcome window is closed
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.checkIconVisible() }
+            return
+        }
         guard let frame = statusItem.button?.window?.frame,
               let screen = statusItem.button?.window?.screen ?? NSScreen.main,
               let right = screen.auxiliaryTopRightArea else { return }        // no notch: always visible
@@ -1158,23 +936,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log("menu bar icon: \(hidden ? "hidden (notch or menu bar manager)" : "visible")")
         guard hidden, !defaults.bool(forKey: "notchTipShown") else { return }
         defaults.set(true, forKey: "notchTipShown")
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "The \(appName) icon is hidden in the menu bar"
-        alert.informativeText = """
-        Either the menu bar is full and macOS hides icons behind the camera, or a menu bar \
-        organizer (such as Bartender, Ice, Hidden Bar or Vorssaint) put new icons in its hidden \
-        section. \(appName) still works.
-
-        To open its menu, open \(appName) again from Applications or Spotlight — the menu appears \
-        next to your pointer.
-
-        To make the icon visible, show your organizer's hidden icons and hold ⌘ while dragging \
-        \(appName) next to the icons you can see, or quit a menu bar app you don't need.
-        """
-        alert.addButton(withTitle: "Show Menu Now")
-        alert.addButton(withTitle: "OK")
-        if alert.runModal() == .alertFirstButtonReturn { showMenuAtPointer() }
+        Island.shared.message("\(appName)'s menu bar icon is hidden. Open \(appName) from Applications to reach its settings.",
+                              symbol: "menubar.rectangle", warning: false, action: "Open Settings",
+                              hideAfter: 14) { [weak self] in self?.showSettings() }
     }
 
     // MARK: Layouts
@@ -1192,6 +956,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         converter = (a != nil && b != nil) ? Converter(a!, b!) : nil
         updateTitle()
         log("layouts: \(layouts.count) enabled, pair=\(a?.id ?? "-") / \(b?.id ?? "-")")
+        refreshWindows()
     }
 
     func updateTitle() {
@@ -1205,85 +970,97 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Menu (rebuilt each time it opens)
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        reloadLayouts()
-        menu.removeAllItems()
-
-        let convert = NSMenuItem(title: "Convert Now (\(shortcut.title))", action: #selector(convertNow), keyEquivalent: "")
-        convert.target = self
-        convert.isEnabled = converter != nil
-        menu.addItem(convert)
-        let tr = NSMenuItem(title: "Translate Now (\(translateShortcut.title))", action: #selector(translateNow), keyEquivalent: "")
-        tr.target = self
-        tr.isEnabled = converter != nil
-        menu.addItem(tr)
-        menu.addItem(.separator())
-
-        if layouts.count < 2 {
-            let hint = NSMenuItem(title: "Add a second keyboard language to get started", action: nil, keyEquivalent: "")
-            hint.isEnabled = false
-            menu.addItem(hint)
-        } else if let a = first, let b = second {
-            let header = NSMenuItem(title: "Languages: \(a.name) ⇄ \(b.name)", action: nil, keyEquivalent: "")
-            header.isEnabled = false
-            menu.addItem(header)
-        }
-        menu.addItem(layoutSubmenu(title: "First Language", selected: first?.id, tag: 0))
-        menu.addItem(layoutSubmenu(title: "Second Language", selected: second?.id, tag: 1))
-        let addLang = NSMenuItem(title: "Add Keyboard Languages…", action: #selector(openKeyboardSettings), keyEquivalent: "")
-        addLang.target = self
-        menu.addItem(addLang)
-        menu.addItem(.separator())
-
-        let sc = NSMenuItem(title: "Change Convert Shortcut… (now \(shortcut.title))", action: #selector(changeShortcut), keyEquivalent: "")
-        sc.target = self
-        menu.addItem(sc)
-        let tsc = NSMenuItem(title: "Change Translate Shortcut… (now \(translateShortcut.title))",
-                             action: #selector(changeTranslateShortcut), keyEquivalent: "")
-        tsc.target = self
-        menu.addItem(tsc)
-        let p = Provider.current
-        let ts = NSMenuItem(title: "Translation Settings… (\(p == .custom ? "Other" : p.title.components(separatedBy: " ").last!) · \(p.shortModel))",
-                            action: #selector(showTranslationSettings), keyEquivalent: "")
-        ts.target = self
-        menu.addItem(ts)
-        menu.addItem(.separator())
-
-        let login = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
-        login.target = self
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(login)
-
-        let trusted = AXIsProcessTrusted()
-        let perm = NSMenuItem(title: trusted ? "Accessibility Access: Granted ✓" : "Grant Accessibility Access…",
-                              action: #selector(openAccessibility), keyEquivalent: "")
-        perm.target = self
-        menu.addItem(perm)
-
-        menu.addItem(.separator())
-        let help = NSMenuItem(title: "How to Use…", action: #selector(showWelcome), keyEquivalent: "")
-        help.target = self
-        menu.addItem(help)
-        menu.addItem(NSMenuItem(title: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-    }
-
-    func layoutSubmenu(title: String, selected: String?, tag: Int) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        for l in layouts {
-            let li = NSMenuItem(title: l.name, action: #selector(pickLayout(_:)), keyEquivalent: "")
-            li.target = self
-            li.representedObject = [tag, l.id] as [Any]
-            li.state = l.id == selected ? .on : .off
-            sub.addItem(li)
-        }
-        item.submenu = sub
+    private func menuItem(_ title: String, _ symbol: String?, _ action: Selector?, enabled: Bool = true) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = action == nil ? nil : self
+        item.isEnabled = enabled
+        if let symbol { item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
         return item
     }
 
-    @objc func pickLayout(_ sender: NSMenuItem) {
+    /// Shows the shortcut at the right edge of a menu item, the way macOS menus do.
+    private func show(_ s: Shortcut, on item: NSMenuItem) {
+        var key: String?
+        if let name = Shortcut.functionKeys[s.keyCode], let n = Int(name.dropFirst()), let u = UnicodeScalar(NSF1FunctionKey + n - 1) {
+            key = String(Character(u))
+        } else if s.keyCode == 49 {
+            key = " "
+        } else if Shortcut.specialKeys[s.keyCode] == nil, let c = s.character {
+            key = String(c).lowercased()
+        }
+        guard let key else { item.title += "  (\(s.title))"; return }
+        var mods: NSEvent.ModifierFlags = []
+        if s.flags.contains(.maskCommand) { mods.insert(.command) }
+        if s.flags.contains(.maskControl) { mods.insert(.control) }
+        if s.flags.contains(.maskAlternate) { mods.insert(.option) }
+        if s.flags.contains(.maskShift) { mods.insert(.shift) }
+        item.keyEquivalent = key
+        item.keyEquivalentModifierMask = mods
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        reloadLayouts()
+        menu.removeAllItems()
+        menu.autoenablesItems = false
+
+        let convert = menuItem("Convert Now", "arrow.left.arrow.right", #selector(convertNow), enabled: converter != nil)
+        show(shortcut, on: convert)
+        menu.addItem(convert)
+        let tr = menuItem("Translate Now", "character.bubble", #selector(translateNow), enabled: converter != nil)
+        show(translateShortcut, on: tr)
+        menu.addItem(tr)
+        menu.addItem(.separator())
+
+        var pair = "Languages"
+        if let a = first, let b = second { pair = "\(a.name) ⇄ \(b.name)" }
+        let langs = menuItem(pair, "globe", nil)
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        if layouts.count < 2 {
+            sub.addItem(menuItem("Add a second keyboard language to get started", nil, nil, enabled: false))
+        } else {
+            for (tag, title, selected) in [(0, "First Language", first?.id), (1, "Second Language", second?.id)] {
+                sub.addItem(menuItem(title, nil, nil, enabled: false))
+                for l in layouts {
+                    let li = menuItem(l.name, nil, #selector(pickLayoutItem(_:)))
+                    li.representedObject = [tag, l.id] as [Any]
+                    li.state = l.id == selected ? .on : .off
+                    li.indentationLevel = 1
+                    sub.addItem(li)
+                }
+                sub.addItem(.separator())
+            }
+        }
+        sub.addItem(menuItem("Add Keyboard Languages…", nil, #selector(openKeyboardSettings)))
+        langs.submenu = sub
+        menu.addItem(langs)
+        menu.addItem(.separator())
+
+        if !AXIsProcessTrusted() {
+            menu.addItem(menuItem("Allow Accessibility Access…", "exclamationmark.triangle.fill", #selector(openAccessibility)))
+        }
+        if case .available(let version) = Updater.shared.state {
+            menu.addItem(menuItem("Update to \(version)…", "arrow.down.circle.fill", #selector(installUpdate)))
+        }
+        let settings = menuItem("Settings…", "gearshape", #selector(showSettingsFromMenu))
+        settings.keyEquivalent = ","
+        menu.addItem(settings)
+        menu.addItem(menuItem("How to Use…", "questionmark.circle", #selector(showWelcome)))
+        if case .available = Updater.shared.state {} else {
+            menu.addItem(menuItem("Check for Updates…", "arrow.triangle.2.circlepath", #selector(checkForUpdates)))
+        }
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(quit)
+    }
+
+    @objc func pickLayoutItem(_ sender: NSMenuItem) {
         guard let info = sender.representedObject as? [Any], let which = info[0] as? Int, let id = info[1] as? String else { return }
-        // Picking the language already used on the other side swaps the two.
+        pickLayout(which, id)
+    }
+
+    /// which: 0 = first language, 1 = second. Picking the language already used on the other side swaps the two.
+    func pickLayout(_ which: Int, _ id: String) {
         if which == 0 {
             if id == second?.id, let a = first { defaults.set(a.id, forKey: Key.second) }
             defaults.set(id, forKey: Key.first)
@@ -1292,81 +1069,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defaults.set(id, forKey: Key.second)
         }
         reloadLayouts()
-    }
-
-    @objc func changeShortcut() { recordShortcut(translate: false) }
-    @objc func changeTranslateShortcut() { recordShortcut(translate: true) }
-
-    /// Asks the user to press the key combination they want.
-    func recordShortcut(translate: Bool) {
-        NSApp.activate(ignoringOtherApps: true)
-        let current = translate ? translateShortcut : shortcut
-        let other = translate ? shortcut : translateShortcut
-        let fallback = translate ? Shortcut.translateDefault : Shortcut.default
-        let alert = NSAlert()
-        alert.messageText = translate ? "Press your new Translate shortcut" : "Press your new Convert shortcut"
-        alert.informativeText = "Use any key together with ⌘, ⌃ or ⌥ — or a function key (F1–F20) on its own."
-        let label = NSTextField(labelWithString: current.title)
-        label.font = .systemFont(ofSize: 26, weight: .semibold)
-        label.alignment = .center
-        label.frame = NSRect(x: 0, y: 0, width: 300, height: 64)
-        label.maximumNumberOfLines = 3
-        label.lineBreakMode = .byWordWrapping
-        alert.accessoryView = label
-        let save = alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        alert.addButton(withTitle: "Reset to \(fallback.title)")
-        save.isEnabled = false
-
-        var picked: Shortcut?
-        recordingShortcut = true
-        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
-            let code = Int64(event.keyCode)
-            if mods.isEmpty && (code == 53 || code == 36 || code == 76) { return event }   // Esc / Return: buttons
-            var flags: CGEventFlags = []
-            if mods.contains(.command) { flags.insert(.maskCommand) }
-            if mods.contains(.control) { flags.insert(.maskControl) }
-            if mods.contains(.option) { flags.insert(.maskAlternate) }
-            if mods.contains(.shift) { flags.insert(.maskShift) }
-            let candidate = Shortcut(keyCode: code, flags: flags)
-            let used = candidate == other ? "\(candidate.title) is already your \(translate ? "Convert" : "Translate") shortcut." : nil
-            if let problem = candidate.problem ?? used {
-                picked = nil
-                label.font = .systemFont(ofSize: 13)
-                label.textColor = .systemRed
-                label.stringValue = problem
-                save.isEnabled = false
-            } else {
-                picked = candidate
-                label.font = .systemFont(ofSize: 26, weight: .semibold)
-                label.textColor = .labelColor
-                label.stringValue = candidate.title
-                save.isEnabled = true
-            }
-            return nil                                                   // don't let the alert handle it
-        }
-        let result = alert.runModal()
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        recordingShortcut = false
-
-        var chosen: Shortcut
-        switch result {
-        case .alertFirstButtonReturn: guard let p = picked else { return }; chosen = p
-        case .alertThirdButtonReturn: chosen = fallback
-        default: return
-        }
-        if chosen == other { NSSound.beep(); return }
-        if translate { translateShortcut = chosen } else { shortcut = chosen }
-        chosen.save(translate: translate)
-        log("\(translate ? "translate" : "convert") shortcut set to \(chosen.title)")
-    }
-
-    @objc func toggleLogin() {
-        do {
-            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
-            else { try SMAppService.mainApp.register() }
-        } catch { log("login item error: \(error)"); NSSound.beep() }
     }
 
     @objc func openAccessibility() {
@@ -1379,41 +1081,228 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func convertNow() { trigger(source: "menu") }
 
-    @objc func showWelcome() {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Welcome to \(appName)"
-        alert.informativeText = """
-        Typed in the wrong keyboard language? Press \(shortcut.title) and \(appName) re-types it in the other language \
-        and switches your keyboard.
+    // MARK: Windows (Settings and Welcome)
 
-        1.  Allow Accessibility access when macOS asks (System Settings › Privacy & Security › Accessibility). \
-        \(appName) needs it to read and re-type text.
-        2.  Pick your two languages from the \(statusItem.button?.title ?? "⇄") menu in the menu bar. \
-        Any keyboard languages you have added in System Settings › Keyboard can be used.
-        3.  Press \(shortcut.title) right after typing, or select text first. Press it again to undo.
-            Prefer another shortcut? Choose "Change Convert Shortcut…" in the menu and press any combination.
+    @objc func showSettingsFromMenu() { showSettings() }
+    @objc func showWelcome() { windows.showWelcome() }
+    @objc func checkForUpdates() { showSettings(.about); Updater.shared.check(manual: true) }
+    @objc func installUpdate() { Updater.shared.install() }
 
-        Translate: press \(translateShortcut.title) to replace the same text with its translation into your other \
-        language. Choose an AI provider, paste your own API key and pick a model in "Translation Settings…".
+    func showSettings(_ pane: SettingsPane? = nil, notice: String? = nil) {
+        syncTranslationChoice()
+        windows.showSettings(pane, notice: notice)
+    }
 
-        Works in any app, including Terminal and SSH sessions.
-        Can't see the icon? Open \(appName) again from Applications and its menu appears next to the pointer.
-        """
-        alert.addButton(withTitle: "Got It")
-        let firstRun = !defaults.bool(forKey: Key.welcomed)
-        if firstRun {
-            alert.showsSuppressionButton = true
-            alert.suppressionButton?.title = "Open \(appName) at login"
-            alert.suppressionButton?.state = .on
+    /// macOS shows its own "allow Accessibility" question; it comes up once per launch.
+    func askForAccessibility() {
+        askedForAccess = true
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+    }
+
+    /// ⌘V / ⌘C / ⌘X / ⌘A / ⌘Z by physical key, so they work in our text fields with any keyboard
+    /// language active; ⌘W closes the window.
+    func installEditKeys() {
+        let actions: [UInt16: Selector] = [9: #selector(NSText.paste(_:)), 8: #selector(NSText.copy(_:)),
+                                           7: #selector(NSText.cut(_:)), 0: #selector(NSText.selectAll(_:)),
+                                           6: Selector(("undo:"))]
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard self?.recordingShortcut != true,
+                  e.modifierFlags.intersection([.command, .control, .option]) == .command else { return e }
+            if e.keyCode == 13 { NSApp.keyWindow?.performClose(nil); return nil }
+            guard let sel = actions[e.keyCode] else { return e }
+            return NSApp.sendAction(sel, to: nil, from: nil) ? nil : e
         }
-        alert.runModal()
-        if firstRun {
+    }
+
+    /// Copies the app's state into what the windows show. Runs about once a second while one is open.
+    func refreshWindows() {
+        let m = windows.model
+        func put<T: Equatable>(_ path: ReferenceWritableKeyPath<SettingsModel, T>, _ value: T) {
+            if m[keyPath: path] != value { m[keyPath: path] = value }
+        }
+        put(\.layouts, layouts.map { LayoutChoice(id: $0.id, name: $0.name) })
+        put(\.firstID, first?.id ?? "")
+        put(\.secondID, second?.id ?? "")
+        put(\.shortcutTitles, [shortcut.title, translateShortcut.title])
+        put(\.shortcutIsDefault, [shortcut == .default, translateShortcut == .translateDefault])
+        put(\.loginOn, SMAppService.mainApp.status == .enabled)
+        put(\.trusted, AXIsProcessTrusted())
+        put(\.provider, Provider.current)
+        put(\.hasKey, Keychain.has(Provider.current.rawValue))            // `has` never asks for the Keychain password
+        if recordingShortcut && !windows.settingsIsKey { stopRecording() }
+    }
+
+    /// The saved provider, model and address; a model that is not in the suggestions gets the typing field.
+    func syncTranslationChoice() {
+        let m = windows.model, p = Provider.current
+        m.provider = p
+        m.model = p.model
+        m.baseURL = Provider.customBaseURL
+        m.typingModel = !p.models.isEmpty && !p.models.contains(p.model)
+    }
+
+    func setShortcut(_ s: Shortcut, translate: Bool) {
+        if translate { translateShortcut = s } else { shortcut = s }
+        s.save(translate: translate)
+        log("\(translate ? "translate" : "convert") shortcut set to \(s.title)")
+        refreshWindows()
+    }
+
+    /// Waits for the next key combination typed in the Settings window. which: 0 = Convert, 1 = Translate.
+    func startRecording(_ which: Int) {
+        stopRecording()
+        recordingShortcut = true                     // the key recorder lets every key through meanwhile
+        windows.model.shortcutProblem = nil
+        windows.model.recording = which
+        recordMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self else { return e }
+            return self.recorded(e, which)
+        }
+    }
+
+    /// Every way out of recording comes through here: a flag left on would switch both shortcuts off.
+    func stopRecording() {
+        if let m = recordMonitor { NSEvent.removeMonitor(m); recordMonitor = nil }
+        recordingShortcut = false
+        if windows.model.recording != nil { windows.model.recording = nil }
+    }
+
+    private func recorded(_ event: NSEvent, _ which: Int) -> NSEvent? {
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let code = Int64(event.keyCode)
+        if mods.isEmpty && code == 53 { stopRecording(); return nil }      // Esc: keep the shortcut as it was
+        var flags: CGEventFlags = []
+        if mods.contains(.command) { flags.insert(.maskCommand) }
+        if mods.contains(.control) { flags.insert(.maskControl) }
+        if mods.contains(.option) { flags.insert(.maskAlternate) }
+        if mods.contains(.shift) { flags.insert(.maskShift) }
+        let candidate = Shortcut(keyCode: code, flags: flags)
+        let other = which == 1 ? shortcut : translateShortcut
+        let taken = candidate == other
+            ? (which == 1 ? "\(candidate.title) is already your Convert shortcut."
+                          : "\(candidate.title) is already your Translate shortcut.")
+            : nil
+        if let problem = candidate.problem ?? taken {
+            windows.model.shortcutProblem = problem  // still recording: the user can try another combination
+            return nil
+        }
+        setShortcut(candidate, translate: which == 1)
+        stopRecording()
+        return nil
+    }
+
+    func wireWindows() {
+        let a = windows.actions, m = windows.model
+        windows.refresh = { [weak self] in self?.refreshWindows() }
+        windows.onWelcomeClosed = { [weak self] in
+            guard let self, m.firstRun else { return }
+            m.firstRun = false
             defaults.set(true, forKey: Key.welcomed)
-            if alert.suppressionButton?.state == .on, SMAppService.mainApp.status != .enabled {
-                try? SMAppService.mainApp.register()
+            if m.loginChoice, SMAppService.mainApp.status != .enabled { try? SMAppService.mainApp.register() }
+            if !AXIsProcessTrusted(), !self.askedForAccess { self.askForAccessibility() }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.stopRecording()
+        }
+
+        a.pickLayout = { [weak self] which, id in self?.pickLayout(which, id) }
+        a.openKeyboardSettings = { [weak self] in self?.openKeyboardSettings() }
+        a.openAccessibility = { [weak self] in self?.openAccessibility() }
+        a.askAccessibility = { [weak self] in
+            guard let self else { return }
+            if self.askedForAccess { self.openAccessibility() } else { self.askForAccessibility() }
+        }
+        a.setLogin = { [weak self] on in
+            do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+            catch { log("login item error: \(error)"); NSSound.beep() }
+            self?.refreshWindows()
+        }
+        a.startRecording = { [weak self] in self?.startRecording($0) }
+        a.stopRecording = { [weak self] in self?.stopRecording() }
+        a.resetShortcut = { [weak self] which in
+            guard let self else { return }
+            self.stopRecording()
+            let fallback = which == 1 ? Shortcut.translateDefault : Shortcut.default
+            if fallback == (which == 1 ? self.shortcut : self.translateShortcut) {
+                m.shortcutProblem = "\(fallback.title) is already your other shortcut."
+                return
+            }
+            m.shortcutProblem = nil
+            self.setShortcut(fallback, translate: which == 1)
+        }
+
+        a.setProvider = { [weak self] p in
+            Provider.current = p
+            m.keyDraft = ""; m.replacingKey = false; m.keyProblem = nil; m.test = .idle; m.notice = nil
+            self?.syncTranslationChoice()
+            self?.refreshWindows()
+            log("translation settings: provider=\(p.rawValue) model=\(p.model)")
+        }
+        a.setModel = { name in
+            let p = m.provider
+            p.model = name.trimmingCharacters(in: .whitespaces)
+            m.model = name
+            m.test = .idle
+        }
+        a.setBaseURL = { address in
+            Provider.customBaseURL = address.trimmingCharacters(in: .whitespaces)
+            m.baseURL = address
+            m.test = .idle
+        }
+        a.saveKey = { [weak self] in
+            let key = m.keyDraft.trimmingCharacters(in: .whitespacesAndNewlines), p = m.provider
+            guard !key.isEmpty else { return }
+            guard Keychain.set(key, p.rawValue) else {
+                m.keyProblem = "Couldn't save the key in the Keychain."
+                return
+            }
+            m.keyDraft = ""; m.replacingKey = false; m.keyProblem = nil; m.notice = nil; m.test = .idle
+            log("translation settings: saved \(p.rawValue) key")
+            self?.refreshWindows()
+        }
+        a.removeKey = { [weak self] in
+            Keychain.delete(m.provider.rawValue)
+            m.keyDraft = ""; m.replacingKey = false; m.keyProblem = nil; m.test = .idle
+            log("translation settings: removed \(m.provider.rawValue) key")
+            self?.refreshWindows()
+        }
+        a.runTest = { [weak self] in
+            guard let self, m.test != .running else { return }
+            guard let conv = self.converter else {
+                m.test = .failed("Choose two languages first.")
+                return
+            }
+            let p = m.provider, model = p.model, base = Provider.customBaseURL
+            let target = languageName(conv.b), other = languageName(conv.a)
+            if p != .custom && !Keychain.has(p.rawValue) {
+                m.test = .failed("Save an API key first.")
+                return
+            }
+            m.test = .running
+            DispatchQueue.global(qos: .userInitiated).async {           // reading the key may wait for a macOS password prompt
+                let key = Keychain.has(p.rawValue) ? (Keychain.get(p.rawValue) ?? "") : ""
+                let began = Date()
+                let result = translate("Good morning", into: target, orElse: other, provider: p, model: model, key: key, baseURL: base)
+                let took = String(format: "%.1f", Date().timeIntervalSince(began))
+                DispatchQueue.main.async {
+                    guard m.provider == p, m.test == .running else { return }
+                    switch result {
+                    case .success(let out):
+                        m.test = .ok("“\(out)” · \(took) " + "s")
+                        log("translation test: \(p.rawValue)/\(model) worked in \(took)s")
+                    case .failure(let e):
+                        m.test = .failed(e.message)
+                        log("translation test: \(p.rawValue)/\(model) failed")
+                    }
+                }
             }
         }
+
+        a.showWelcome = { [weak self] in self?.showWelcome() }
+        a.closeWelcome = { [weak self] in self?.windows.closeWelcome() }
+        a.showSettings = { [weak self] pane in self?.showSettings(pane) }
+        a.showLog = { NSWorkspace.shared.open(logURL) }
     }
 
     // MARK: Key recorder + shortcut
@@ -1425,6 +1314,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                 eventsOfInterest: mask, callback: { _, type, event, ctx in
             let app = Unmanaged<App>.fromOpaque(ctx!).takeUnretainedValue()
+            if Island.shared.isInteractive, event.getIntegerValueField(.eventSourceUserData) != syntheticMarker {
+                if type == .keyDown, event.getIntegerValueField(.keyboardEventKeycode) == 53 {
+                    Island.shared.dismiss()
+                    return nil                               // Esc closes the island and goes no further
+                }
+                if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown,
+                   !Island.shared.screenFrame().insetBy(dx: -4, dy: -4).contains(NSEvent.mouseLocation) {
+                    Island.shared.dismiss()
+                }
+            }
             if app.recordingShortcut { return Unmanaged.passUnretained(event) }
             if let which = app.matchShortcut(type, event) {
                 if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
@@ -1464,6 +1363,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if event.getIntegerValueField(.eventSourceUserData) == syntheticMarker || type == .keyUp { return }
         undo = nil
         guard type == .keyDown else { typed.removeAll(); return }          // mouse click
+        if NSApp.isActive { typed.removeAll(); return }                   // our own windows (the API key field): never kept
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         let flags = event.flags
         if flags.contains(.maskCommand) || flags.contains(.maskControl) { typed.removeAll(); return }
@@ -1606,59 +1506,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func translateNow() { triggerTranslate(source: "menu") }
 
-    @objc func showTranslationSettings() { _ = runTranslationSettings(message: nil) }
-
-    /// Returns true if the user saved working settings.
-    func runTranslationSettings(message: String?) -> Bool {
-        NSApp.activate(ignoringOtherApps: true)
-        let form = TranslationSettingsView()
-        var problem = message
-        while true {
-            let alert = NSAlert()
-            alert.messageText = "Translation Settings"
-            alert.informativeText = (problem.map { "⚠️ \($0)\n\n" } ?? "")
-                + "Choose any AI provider and paste your own API key. Fast models give the quickest translations."
-            alert.accessoryView = form.view
-            alert.addButton(withTitle: "Save")
-            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-            alert.addButton(withTitle: "Remove Key")
-            alert.window.initialFirstResponder = form.keyField
-            // ⌘V / ⌘C / ⌘X / ⌘A / ⌘Z by physical key, so they work with any keyboard language active.
-            let actions: [UInt16: Selector] = [9: #selector(NSText.paste(_:)), 8: #selector(NSText.copy(_:)),
-                                               7: #selector(NSText.cut(_:)), 0: #selector(NSText.selectAll(_:)),
-                                               6: Selector(("undo:"))]
-            let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-                guard e.modifierFlags.intersection([.command, .control, .option]) == .command,
-                      let sel = actions[e.keyCode] else { return e }
-                return NSApp.sendAction(sel, to: nil, from: nil) ? nil : e
-            }
-            defer { if let monitor { NSEvent.removeMonitor(monitor) } }
-            switch alert.runModal() {
-            case .alertFirstButtonReturn:
-                problem = form.save()
-                if problem == nil { return true }
-            case .alertThirdButtonReturn:
-                form.removeKey()
-                problem = "The \(form.provider.title) key was removed."
-            default:
-                return false
-            }
-        }
-    }
-
+    /// A problem, shown in the island with a way to the settings.
     func showTranslationError(_ message: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Translation didn't work"
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Translation Settings…")
-        if alert.runModal() == .alertSecondButtonReturn { showTranslationSettings() }
-    }
-
-    func setBusy(_ on: Bool) {
-        updateTitle()
-        if on { statusItem.button?.title += " …" }
+        Island.shared.message(message, action: "Open Settings") { [weak self] in
+            self?.showSettings(.translation, notice: message)
+        }
     }
 
     /// Translate the text just typed (or the selection) between the two chosen languages.
@@ -1668,20 +1520,29 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard AXIsProcessTrusted() else { NSSound.beep(); openAccessibility(); return }
         guard let conv = converter else { NSSound.beep(); return }
         let p = Provider.current
-        if p != .custom && !Keychain.has(p.rawValue) {
-            // The settings window takes focus away from the text, so the user presses the shortcut again after.
-            _ = runTranslationSettings(message: "Add an API key to start translating.")
+        #if DEBUG
+        // Test builds only (needs debugSignals): a canned result, so no key, no network and no Keychain prompt.
+        let test = source == "signal"
+        let fake = test ? defaults.string(forKey: "debugFakeTranslation") : nil
+        #else
+        let test = false
+        let fake: String? = nil
+        #endif
+        if fake == nil && p != .custom && !Keychain.has(p.rawValue) {
+            Island.shared.message("Add an API key to start translating.",
+                                  symbol: "key.fill", warning: false, action: "Open Settings") { [weak self] in
+                self?.showSettings(.translation)
+            }
             return
         }
         let model = p.model, baseURL = Provider.customBaseURL
         busy = true
-        setBusy(true)
         let started = Date()
-        let all = typed
+        let all = test ? [] : typed                  // a test run never touches what the user is typing
         let ctx = KeyboardContext()
         let front = NSWorkspace.shared.frontmostApplication
         let inTerminal = terminalApps.contains(front?.bundleIdentifier ?? "")
-        let mouse = NSEvent.mouseLocation
+        let island = Island.shared
 
         var key = ""                                 // read on the background queue below
         // Which way? Text written with the first layout's letters goes to the second language, and back.
@@ -1689,6 +1550,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let dir = conv.direction(of: text, current: ctx.currentID) ?? .aToB
             let (to, from) = dir == .aToB ? (conv.b, conv.a) : (conv.a, conv.b)
             let start = Date()
+            #if DEBUG
+            if let fake { usleep(1_500_000); log("translate: canned test result"); return .success((fake, conv.direction(of: fake, current: nil) == .aToB ? conv.a : conv.b)) }
+            #endif
             let r = translate(text, into: languageName(to), orElse: languageName(from),
                               provider: p, model: model, key: key, baseURL: baseURL)
             switch r {
@@ -1704,54 +1568,202 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return .success((out, layout))
             }
         }
+        func header(_ layout: Layout?) -> String {
+            let to = layout ?? conv.b, from = to === conv.a ? conv.b : conv.a
+            return "\(languageName(from)) → \(languageName(to))"
+        }
+        let translated = "Translated"
+        let nothing = "Nothing to translate. Type something, or select text first."
+        func note(_ text: String, _ symbol: String = "text.cursor") {
+            island.message(text, symbol: symbol, warning: false, hideAfter: 5)
+        }
 
         queue.async { [self] in
-            defer { DispatchQueue.main.async { self.busy = false; self.setBusy(false) } }
-            // Read here, not on the main thread: after an update macOS may ask for the Keychain password.
-            key = Keychain.get(p.rawValue) ?? ""
-            var failure: TranslateError?
+            #if DEBUG
+            signalRun = test
+            defer { signalRun = false }
+            #endif
+            defer { DispatchQueue.main.async { self.busy = false } }
             let recent = usable(all, inTerminal)
+            if !recent.isEmpty { island.working(.translating) }
+            // Read here, not on the main thread: after an update macOS may ask for the Keychain password.
+            if fake == nil { key = Keychain.get(p.rawValue) ?? "" }
+
             if !recent.isEmpty {
+                // Text LayoutSwap watched being typed: delete it and type the translation.
                 switch work(String(recent)) {
-                case .failure(let e): failure = e
+                case .failure(let e): showTranslationError(e.message)
                 case .success(let (out, layout)):
                     // Only replace it if the user is still where they were and hasn't typed more.
                     let unchanged = DispatchQueue.main.sync {
                         self.typed == all && NSWorkspace.shared.frontmostApplication == front
                     }
-                    guard unchanged else { log("translate: text changed while waiting — skipped"); NSSound.beep(); return }
+                    guard unchanged else {
+                        log("translate: text changed while waiting — showing the translation instead")
+                        island.result(out, header: header(layout), canReplace: false)
+                        return
+                    }
                     let result = sanitizeOutput(out, singleLine: inTerminal)
                     replaceTyped(recent, with: result, ctx, inTerminal: inTerminal) { self.pasteText($0, ctx) }
                     DispatchQueue.main.async { self.typed = Array(all.dropLast(recent.count)) + Array(result); self.undo = nil }
                     if let layout { switchTo(layout) }
+                    island.done(translated)
                     log("translate: replaced, \(String(format: "%.1f", Date().timeIntervalSince(started)))s from key press")
                 }
+                return
+            }
+
+            // Nothing recorded. Text in a field the user can type in is replaced in place — what is
+            // selected there, or else what is before the cursor. Text that can only be read (a web
+            // page, a PDF, Terminal output) is shown in the island.
+            var selection: String?
+            var selectionIsEditable = false
+            var picked: FieldRead?
+            var field: (el: AXUIElement, singleLine: Bool)?
+            if inTerminal {
+                selection = grabSelection(ctx)
             } else {
-                // Selected text anywhere — a web page, a PDF, Terminal output: show the translation in a popup.
-                guard let text = grabSelection(ctx) else {
-                    log("translate: nothing typed and nothing selected"); NSSound.beep(); return
+                enableAppAccessibility()
+                switch focusedField() {
+                case .secure:
+                    log("translate: a password field has focus — not touched")
+                    note("LayoutSwap never reads password fields.", "lock.fill")
+                    return
+                case .text(let el, let singleLine):
+                    if let f = readSelection(el) { picked = f; field = (el, singleLine) }
+                    else if axRange(el, kAXSelectedTextRangeAttribute as String)?.length == 0 || debugTargetPID != nil { field = (el, singleLine) }
+                    else if let t = grabSelection(ctx) { selection = t; selectionIsEditable = true }
+                    else { field = (el, singleLine) }
+                case .other(let what):
+                    #if DEBUG
+                    if debugTargetPID != nil { log("field: focus is on \(what); a background test never presses keys"); return }
+                    #endif
+                    selection = grabSelection(ctx)
+                case .none:
+                    #if DEBUG
+                    if debugTargetPID != nil { log("field: nothing has focus; a background test never presses keys"); return }
+                    #endif
+                    selection = grabSelection(ctx)
                 }
+            }
+
+            if let text = selection {
                 let canReplace = !inTerminal && selectionLength() != nil
-                DispatchQueue.main.async { self.popup.showLoading(at: mouse) }
-                let r = work(text)
-                DispatchQueue.main.async {
-                    switch r {
-                    case .failure(let e): self.popup.showError(e.message)
-                    case .success(let (out, layout)):
-                        let to = layout ?? conv.b, from = to === conv.a ? conv.b : conv.a
-                        self.popup.onReplace = { [weak self] result in
-                            guard let self else { return }
-                            let fresh = KeyboardContext()
-                            let safe = sanitizeOutput(result, singleLine: false)
-                            self.queue.async { usleep(150_000); self.pasteText(safe, fresh) }
+                island.working(.translating)
+                switch work(text) {
+                case .failure(let e): showTranslationError(e.message)
+                case .success(let (out, layout)):
+                    // Selected inside a field the user can type in, but the app only gives the text
+                    // through copy: paste the translation over it if it is still what is selected.
+                    if selectionIsEditable, text.count <= fieldHardLimit,
+                       NSWorkspace.shared.frontmostApplication == front, grabSelection(ctx) == text {
+                        pasteText(sanitizeOutput(out, singleLine: false), ctx)
+                        if let layout { switchTo(layout) }
+                        island.done(translated)
+                        log("translate: selection in a text field replaced (pasted), "
+                            + "\(String(format: "%.1f", Date().timeIntervalSince(started)))s from key press")
+                        return
+                    }
+                    // Selected text that can only be read — a web page, a PDF, Terminal output: show the translation.
+                    island.result(out, header: header(layout), canReplace: canReplace) { [weak self] in
+                        guard let self else { return }
+                        let fresh = KeyboardContext()
+                        let safe = sanitizeOutput(out, singleLine: false)
+                        self.queue.async { usleep(150_000); self.pasteText(safe, fresh) }
+                    }
+                    log("translate: shown for \(text.count) selected chars (replace \(canReplace ? "offered" : "not offered"))")
+                }
+                return
+            }
+
+            guard let field else {
+                log("translate: nothing typed, nothing selected and no text field in focus")
+                note(nothing)
+                return
+            }
+
+            // A text field with the cursor in it: translate what is before the cursor, in place.
+            island.working(.reading)
+            var read: FieldRead? = picked
+            var grabbed = picked?.text ?? ""
+            if picked == nil { switch readField(field.el) {
+            case .success(let f): read = f; grabbed = f.text
+            case .failure(.unreadable(let why)):
+                #if DEBUG
+                if debugTargetPID != nil { log("field: unreadable (\(why)); a background test never presses keys"); island.dismiss(); return }
+                #endif
+                log("field: Accessibility can't read it (\(why)) — selecting with the keyboard instead")
+                switch grabFieldWithKeyboard(ctx) {
+                case .success(let t): grabbed = t
+                case .failure(let problem): log("translate: field skipped — \(problem.logText)"); note(problem.userText ?? nothing); return
+                }
+            case .failure(let problem): log("translate: field skipped — \(problem.logText)"); note(problem.userText ?? nothing); return
+            } }
+            let (lead, core, trail) = splitBlank(grabbed)
+            island.working(.translating)
+            switch work(core) {
+            case .failure(let e):
+                if read == nil, NSWorkspace.shared.frontmostApplication == front { press(kRight) }   // drop our selection
+                showTranslationError(e.message)
+            case .success(let (out, layout)):
+                var safe = lead + sanitizeOutput(out, singleLine: field.singleLine) + trail
+                var problem: String? = NSWorkspace.shared.frontmostApplication == front ? nil : "another app is in front"
+                var byKeyboard = read == nil
+                if problem == nil {
+                    if let f = read {
+                        problem = f.selection ? stillSelected(f) : selectForReplace(f)
+                        // Some web editors take no selection through Accessibility. The field itself has not
+                        // changed, so select the same text with the keyboard, and paste only if it is that text.
+                        if let why = problem, !f.selection, selectionUnsupported(why), debugTargetPID == nil {
+                            log("field: \(why) in \(front?.bundleIdentifier ?? "?") — selecting with the keyboard instead")
+                            if case .success(let again) = grabFieldWithKeyboard(ctx) {
+                                let (l, c, t) = splitBlank(again)
+                                if sameText(c, core) {
+                                    safe = l + sanitizeOutput(out, singleLine: field.singleLine) + t
+                                    byKeyboard = true
+                                    problem = nil
+                                } else {
+                                    press(kRight)                              // drop our selection
+                                    problem = "the keyboard selected other text"
+                                }
+                            }
                         }
-                        self.popup.showResult(out, header: "\(languageName(from)) → \(languageName(to))",
-                                              canReplace: canReplace)
+                    }
+                    else if grabSelection(ctx) != grabbed { problem = "the selection changed" }
+                }
+                if let problem {
+                    log("translate: field not replaced in \(front?.bundleIdentifier ?? "?") (\(problem)) — showing the translation instead")
+                    island.result(out, header: header(layout), canReplace: false)
+                    return
+                }
+                // Write straight into a native text view; paste into web content, then check it landed.
+                var how = "pasted"
+                let before = read.flatMap { axString($0.element, kAXValueAttribute as String) }
+                switch (byKeyboard ? nil : read).map({ insideWebContent($0.element) ? .untouched : writeOverSelection($0, safe) }) ?? .untouched {
+                case .done: how = "written directly"
+                case .unsure:
+                    log("translate: the field changed in an unexpected way — stopped")
+                    island.result(out, header: header(layout), canReplace: false)
+                    return
+                case .untouched:
+                    #if DEBUG
+                    if debugTargetPID != nil { log("translate: direct write not used; a background test never pastes"); island.dismiss(); return }
+                    #endif
+                    pasteText(safe, ctx)
+                    if let f = read, let before, !pasteLanded(f, before: before) {
+                        // Drop our selection, so the next key the user presses does not type over their text.
+                        if byKeyboard { press(kRight) }
+                        else if !f.selection { _ = axSelect(f.element, NSRange(location: f.cursor, length: 0)) }
+                        log("translate: the paste did not reach the field — showing the translation instead")
+                        island.result(out, header: header(layout), canReplace: false)
+                        return
                     }
                 }
-                log("translate: popup for \(text.count) selected chars (replace \(canReplace ? "offered" : "not offered"))")
+                if let layout { switchTo(layout) }
+                island.done(translated)
+                log("translate: \(picked != nil ? "selection in a text field" : "field") replaced (\(byKeyboard ? "keyboard" : "accessibility") selection, \(how)), "
+                    + "\(String(format: "%.1f", Date().timeIntervalSince(started)))s from key press")
             }
-            if let failure { DispatchQueue.main.async { self.showTranslationError(failure.message) } }
         }
     }
 
@@ -1775,6 +1787,46 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 let args = CommandLine.arguments
 func arg(_ name: String) -> String? { args.firstIndex(of: name).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
 
+if let path = arg("--orb-sheet") {                   // a still picture of every orb figure, for checking the design
+    exit(MainActor.assumeIsolated { renderOrbSheet(to: path, at: Double(arg("--at") ?? "") ?? 2, light: args.contains("--light")) } ? 0 : 1)
+}
+if let path = arg("--island-sheet") {                // a still picture of every island state
+    exit(MainActor.assumeIsolated { renderIslandSheet(to: path) } ? 0 : 1)
+}
+if let dir = arg("--icon") {                         // the app icon as an .iconset folder (used by build.sh)
+    exit(MainActor.assumeIsolated { renderIconSet(to: dir, style: arg("--style") ?? "arrows") } ? 0 : 1)
+}
+if let path = arg("--icon-choices") {                // the icon candidates side by side
+    exit(MainActor.assumeIsolated { renderIconChoices(to: path) } ? 0 : 1)
+}
+if let dir = arg("--window-shots") {                 // pictures of the Settings and Welcome windows
+    exit(MainActor.assumeIsolated { renderWindowShots(to: dir, dark: args.contains("--dark")) } ? 0 : 1)
+}
+if args.contains("--check-update") {                 // what an update check finds: --check-update [--feed URL]
+    let feed = arg("--feed").flatMap { URL(string: $0) }
+    switch UpdateFeed.fetch(feed ?? UpdateFeed.latest, anyHost: feed != nil) {
+    case .success(let r):
+        print("latest \(r.version), running \(appVersion), newer: \(versionIsNewer(r.version, than: appVersion)), zip: \(r.zip?.absoluteString ?? "none")")
+        exit(0)
+    case .failure(let e): print("error: \(e.message)"); exit(1)
+    }
+}
+if let path = arg("--verify-update") {               // would this copy of the app be accepted as an update?
+    if let no = Installer.refusal(of: URL(fileURLWithPath: path), newerThan: appVersion) { print("refused: \(no.message)"); exit(1) }
+    print("accepted"); exit(0)
+}
+#if DEBUG
+if let target = arg("--install-update") {            // test builds only: --install-update TARGET.app --feed URL (replaces TARGET, with every check)
+    guard let feed = arg("--feed").flatMap({ URL(string: $0) }) else { print("needs --feed URL"); exit(1) }
+    switch UpdateFeed.fetch(feed, anyHost: true) {
+    case .failure(let e): print("error: \(e.message)"); exit(1)
+    case .success(let r):
+        guard let zip = r.zip else { print("refused: the release has no zip"); exit(1) }
+        if let no = Installer.install(zip: zip, over: URL(fileURLWithPath: target), newerThan: appVersion) { print("refused: \(no.message)"); exit(1) }
+        print("installed \(r.version) at \(target)"); exit(0)
+    }
+}
+#endif
 if args.contains("--layouts") {                     // list keyboard layouts and their ids
     for l in enabledLayouts(includeAllInstalled: args.contains("--all")) { print("\(l.id)\t\(l.name)\t\(l.lang)") }
     exit(0)
@@ -1794,6 +1846,7 @@ if let text = arg("--convert") {                     // --convert TEXT [--from I
     }
     exit(0)
 }
+#if DEBUG   // not in a released app: it would let any program translate with the user's saved key
 if let text = arg("--translate") {                   // --translate TEXT [--to LANGUAGE --other LANGUAGE]
     let p = Provider.current
     let r = translate(text, into: arg("--to") ?? "English", orElse: arg("--other") ?? "Hebrew", provider: p,
@@ -1803,6 +1856,7 @@ if let text = arg("--translate") {                   // --translate TEXT [--to L
     case .failure(let e): print("error (\(p.rawValue)/\(p.model)): \(e.message)"); exit(1)
     }
 }
+#endif
 if let mode = arg("--login") {
     do {   // "on" / "off" change it; anything else only reports the status
         if mode == "on" { try SMAppService.mainApp.register() } else if mode == "off" { try SMAppService.mainApp.unregister() }

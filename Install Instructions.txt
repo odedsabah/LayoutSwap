@@ -10,13 +10,14 @@ INSTALL
 3. When asked, allow Accessibility access:
    System Settings › Privacy & Security › Accessibility › turn on LayoutSwap.
 
-CHOOSE YOUR LANGUAGES
-Click the ⇄ icon in the menu bar (for example "EN⇄HE"):
-  • First Language / Second Language — any keyboard you've added.
-  • Need another language? "Add Keyboard Languages…" opens
-    System Settings › Keyboard › Input Sources.
-  • Change Convert / Translate Shortcut… — press any key combination you like
+SETTINGS
+Open LayoutSwap again from Applications (or click the ⇄ icon in the menu bar
+and choose "Settings…"):
+  • General — your two languages: any keyboard you've added on this Mac.
+  • Shortcuts — click a shortcut and press any key combination you like
     (defaults ⌥⌘R to convert, ⌥⌘T to translate).
+  • Translation — your AI provider, API key and model.
+  • About — updates.
 
 USE
   • Typed in the wrong language? Press your shortcut (⌥⌘R by default). The wrong words are
@@ -26,20 +27,24 @@ USE
   • Works in every app, including Terminal and SSH sessions.
 
 TRANSLATE (optional)
-  • Menu › Translation Settings…: pick a provider (Google Gemini, Anthropic Claude,
-    OpenAI, or any OpenAI-compatible service), paste your own API key and pick a model.
-    Fast models are recommended in the window.
-  • Press ⌥⌘T right after typing to replace what you typed with its translation.
-  • Select text anywhere and press ⌥⌘T: a small window shows the translation,
-    with Copy and Replace.
+  • Settings › Translation: pick a provider (Google Gemini, Anthropic Claude,
+    OpenAI, or any OpenAI-compatible service), paste your own API key, click Save
+    and pick a model. The first model in the list is the fastest.
+  • Press ⌥⌘T right after typing, or in a text field (with or without a
+    selection), to replace the text with its translation.
+  • Select text you can only read (a web page, a PDF) and press ⌥⌘T: the
+    translation appears in the black island at the top of the screen, with Copy
+    (and Replace, where the app lets you type at that spot).
   • Your key is kept in the macOS Keychain. Text is sent only when you press Translate.
 
 Note: while LayoutSwap runs, your shortcut is reserved for it, so pick one
 your other apps don't need.
 
+UPDATES
+LayoutSwap checks for a new version once a day and offers to install it
+(Settings › About). After an update macOS may ask once for your Mac password so
+LayoutSwap can use its saved API key: choose "Always Allow".
 Updating from version 1.1 or earlier: allow Accessibility access once more.
-If macOS asks for your password so LayoutSwap can use its saved API key,
-choose "Always Allow".
 
 UNINSTALL
 Quit LayoutSwap from its menu and move it from Applications to the Trash.
