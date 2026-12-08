@@ -15,19 +15,31 @@ Click the ⇄ icon in the menu bar (for example "EN⇄HE"):
   • First Language / Second Language — any keyboard you've added.
   • Need another language? "Add Keyboard Languages…" opens
     System Settings › Keyboard › Input Sources.
-  • Change Shortcut… — press any key combination you like (default ⌥⌘R).
+  • Change Convert / Translate Shortcut… — press any key combination you like
+    (defaults ⌥⌘R to convert, ⌥⌘T to translate).
 
 USE
-  • Typed in the wrong language? Press your shortcut (⌥⌘R by default). The text is re-typed in the
-    other language and your keyboard switches.
+  • Typed in the wrong language? Press your shortcut (⌥⌘R by default). The wrong words are
+    re-typed in the other language and your keyboard switches. Correct words are left alone.
   • Press it again to undo.
   • For older text: select it first, then press the shortcut.
   • Works in every app, including Terminal and SSH sessions.
 
+TRANSLATE (optional)
+  • Menu › Translation Settings…: pick a provider (Google Gemini, Anthropic Claude,
+    OpenAI, or any OpenAI-compatible service), paste your own API key and pick a model.
+    Fast models are recommended in the window.
+  • Press ⌥⌘T right after typing to replace what you typed with its translation.
+  • Select text anywhere and press ⌥⌘T: a small window shows the translation,
+    with Copy and Replace.
+  • Your key is kept in the macOS Keychain. Text is sent only when you press Translate.
+
 Note: while LayoutSwap runs, your shortcut is reserved for it, so pick one
 your other apps don't need.
 
-After updating LayoutSwap, allow Accessibility access again.
+Updating from version 1.1 or earlier: allow Accessibility access once more.
+If macOS asks for your password so LayoutSwap can use its saved API key,
+choose "Always Allow".
 
 UNINSTALL
 Quit LayoutSwap from its menu and move it from Applications to the Trash.

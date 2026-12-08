@@ -14,17 +14,33 @@ ghbdtn rfr ltkf   ⌥⌘R →   привет как дела
 It re-types the text as if the right keyboard had been active, then switches your keyboard
 so you can keep typing. Press the shortcut again to undo.
 
+A second shortcut **translates** between your two languages: what you just typed is replaced
+in place, and selected text anywhere (a web page, Slack, a PDF, Terminal) opens a small
+window with its translation.
+
+```
+בוקר טוב, מה שלומך?   ⌥⌘T →   Good morning, how are you?
+```
+
 ## Features
 
 - **Any two languages.** Pick them from the menu bar (`EN⇄HE`), from the keyboards you have
   added in System Settings › Keyboard › Input Sources.
 - **Works everywhere**, including Terminal, SSH sessions, and terminal apps such as Claude Code:
   it deletes what you just typed and types the fix, so it doesn't need to select anything.
-- **Older text:** select it and press the shortcut.
+- **Only the wrong words.** Each word is checked with the macOS spelling dictionaries, so in
+  `שלום tbh vukl` only `tbh vukl` is fixed (→ `שלום אני הולך`), and text that is already
+  correct is left alone. Works across several lines in regular text fields.
+- **Older text:** select it and press the shortcut (the whole selection is converted).
 - **Automatic direction.** It detects which language the text was typed in.
-- **Your shortcut, your choice.** ⌥⌘R by default; pick **Change Shortcut…** in the menu and
-  press any combination you like (with ⌘, ⌃ or ⌥, or a function key F1–F20 on its own).
-- Universal app (Apple Silicon + Intel), macOS 13 or later. No network access, no tracking.
+- **Translate anywhere** with your own AI provider: Google Gemini, Anthropic Claude, OpenAI,
+  or any OpenAI-compatible service (OpenRouter, Groq, Together, DeepSeek, Mistral, local Ollama).
+  You bring the API key and choose the model; fast models are recommended in the settings.
+- **Your shortcuts, your choice.** Convert is ⌥⌘R and Translate is ⌥⌘T by default; pick
+  **Change Convert Shortcut…** or **Change Translate Shortcut…** in the menu and press any
+  combination you like (with ⌘, ⌃ or ⌥, or a function key F1–F20 on its own).
+- Universal app (Apple Silicon + Intel), macOS 13 or later. No tracking. Converting never uses
+  the network; translating sends only the text you translate, only to the provider you chose.
 
 ## Install
 
@@ -35,13 +51,40 @@ so you can keep typing. Press the shortcut again to undo.
    **Open Anyway** next to LayoutSwap, and confirm.
 4. Allow **Accessibility** access when asked
    (System Settings › Privacy & Security › Accessibility › LayoutSwap). LayoutSwap needs it to
-   read the keys you type and re-type the text. After updating LayoutSwap, macOS asks for this
-   permission again (the app is not signed with an Apple Developer ID).
+   read the keys you type and re-type the text. Updating from 1.1 or earlier asks for this
+   once more; from 1.2 on, updates keep the permission.
 5. Click the `⇄` icon in the menu bar and choose your two languages.
 
-> The examples use the default shortcut, ⌥⌘R. To use another one, choose **Change Shortcut…**
-> in the menu and press the combination you want. The shortcut is reserved for LayoutSwap
-> while it runs, so pick one your other apps don't need.
+## Translation
+
+1. In the menu choose **Translation Settings…**.
+2. Pick a provider, click **Get a Key…** to create an API key on the provider's site, and paste it.
+3. Pick a model. Recommended fast models:
+
+   | Provider | Fast (recommended) | Smarter, slower |
+   |---|---|---|
+   | Google Gemini | `gemini-4-hydrogen`, `gemini-3.5-flash-lite` | `gemini-4-neon`, `gemini-4-carbon` |
+   | Anthropic Claude | `claude-haiku-5-5` | `claude-sonnet-5-5`, `claude-opus-5-5` |
+   | OpenAI | `gpt-6-luna`, `gpt-6.1-terra` | `gpt-6.2-sol` |
+   | Other (OpenAI-compatible) | type the service's address and model name | |
+
+   You can type any other model name too.
+4. Press ⌥⌘T:
+   - **right after typing** — what you typed (since your last click, including earlier lines
+     and text you fixed with Convert) is replaced by its translation, and the keyboard switches
+     to the language of the result;
+   - **with text selected anywhere** — a small window next to the pointer shows the translation,
+     with **Copy** and, where you can edit, **Replace** (puts the translation in place of the
+     selection). Esc or a click elsewhere closes it.
+
+   Text in your first language becomes your second, and the other way round.
+
+Your key is stored in the macOS Keychain and usage is billed by the provider to your key. If
+macOS asks for your Mac password so LayoutSwap can read the key, choose **Always Allow**.
+
+> The examples use the default shortcuts, ⌥⌘R and ⌥⌘T. To use others, choose **Change Convert
+> Shortcut…** or **Change Translate Shortcut…** in the menu and press the combination you want.
+> The shortcuts are reserved for LayoutSwap while it runs, so pick ones your other apps don't need.
 
 > **Can't see the icon?** A full menu bar hides icons behind the camera notch, and menu bar
 > organizers (Bartender, Ice, Hidden Bar…) put new icons in their hidden section. Open
@@ -49,10 +92,18 @@ so you can keep typing. Press the shortcut again to undo.
 
 ## How it works
 
-- **Right after typing:** LayoutSwap remembers the keys typed since your last click, Enter,
-  arrow key or shortcut. On the shortcut it sends Backspace for each of them and types the converted text.
+- **Right after typing:** LayoutSwap remembers the keys typed since your last click, arrow key
+  or app switch (in terminals: since the last Enter). On the shortcut it checks each word with
+  the macOS spelling dictionaries, sends Backspace for the part that changes and types the fix.
+  Earlier lines are only touched after the app confirms (through Accessibility) that they are
+  still in the field — in a chat, Enter may already have sent them. Press the shortcut again
+  right away to undo. If every word is already correct it just beeps; select the text to force it.
+- **Translate:** it sends that text to your provider and asks for the translation only
+  (structured output: the answer must be `{"translation": "…"}`), then replaces the text the
+  same way. If you click elsewhere or keep typing while it waits, nothing is replaced.
 - **Nothing typed recently:** it copies the selection (or the line up to the cursor), converts
   it, pastes it back, and restores your clipboard.
+- **Languages without a macOS spelling dictionary** are converted as a whole, as before.
 - The character mapping is read from your installed keyboard layouts (`UCKeyTranslate`), so it
   matches your exact layouts, e.g. *Hebrew* vs *Hebrew – PC*, *Russian* vs *Russian – PC*.
 

@@ -31,7 +31,15 @@ iconutil -c icns build/tmp/AppIcon.iconset -o $APP/Contents/Resources/AppIcon.ic
 # Ad-hoc signature with the default (code-hash) requirement. A looser requirement would let
 # any app using this bundle id inherit LayoutSwap's Accessibility permission, so after each
 # update macOS asks for the permission again. Sign with a Developer ID to avoid that.
-codesign --force -s - --identifier $ID $APP
+# Sign with a stable local certificate when there is one ("LayoutSwap Local Signing" in the
+# login keychain): macOS then keeps Accessibility access and the saved API keys across updates.
+# Without it, sign ad hoc (each build is then a "new" app to macOS).
+SIGN_ID="LayoutSwap Local Signing"
+if security find-certificate -c "$SIGN_ID" >/dev/null 2>&1; then
+  codesign --force -s "$SIGN_ID" --identifier $ID $APP
+else
+  codesign --force -s - --identifier $ID $APP
+fi
 echo "Built $APP"
 
 case "$1" in
