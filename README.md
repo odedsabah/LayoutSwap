@@ -1,6 +1,6 @@
 # LayoutSwap
 
-**Typed a whole sentence with the wrong keyboard language? Press ⌥⌘R.**
+**Typed a whole sentence with the wrong keyboard language? Press one shortcut.**
 
 LayoutSwap is a tiny macOS menu-bar app that fixes text typed with the wrong keyboard layout,
 for **any pair of languages** — English ⇄ Hebrew, English ⇄ Russian, Arabic, Greek, Ukrainian,
@@ -12,7 +12,7 @@ ghbdtn rfr ltkf   ⌥⌘R →   привет как дела
 ```
 
 It re-types the text as if the right keyboard had been active, then switches your keyboard
-so you can keep typing. Press ⌥⌘R again to undo.
+so you can keep typing. Press the shortcut again to undo.
 
 ## Features
 
@@ -22,7 +22,8 @@ so you can keep typing. Press ⌥⌘R again to undo.
   it deletes what you just typed and types the fix, so it doesn't need to select anything.
 - **Older text:** select it and press the shortcut.
 - **Automatic direction.** It detects which language the text was typed in.
-- **Choose the shortcut:** ⌥⌘R (default), ⌘R, ⇧⌘R or ⌃⌘R.
+- **Your shortcut, your choice.** ⌥⌘R by default; pick **Change Shortcut…** in the menu and
+  press any combination you like (with ⌘, ⌃ or ⌥, or a function key F1–F20 on its own).
 - Universal app (Apple Silicon + Intel), macOS 13 or later. No network access, no tracking.
 
 ## Install
@@ -38,8 +39,9 @@ so you can keep typing. Press ⌥⌘R again to undo.
    permission again (the app is not signed with an Apple Developer ID).
 5. Click the `⇄` icon in the menu bar and choose your two languages.
 
-> The default shortcut is ⌥⌘R so that ⌘R keeps reloading pages in your browser.
-> If you pick ⌘R from the menu, it converts text instead of reloading while LayoutSwap runs.
+> The examples use the default shortcut, ⌥⌘R. To use another one, choose **Change Shortcut…**
+> in the menu and press the combination you want. The shortcut is reserved for LayoutSwap
+> while it runs, so pick one your other apps don't need.
 
 > **Can't see the icon?** A full menu bar hides icons behind the camera notch, and menu bar
 > organizers (Bartender, Ice, Hidden Bar…) put new icons in their hidden section. Open

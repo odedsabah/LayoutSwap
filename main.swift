@@ -140,16 +140,77 @@ struct Converter {
     }
 }
 
-// MARK: - Shortcuts
+// MARK: - Shortcut (any key combination the user records)
 
-struct Shortcut { let title: String; let keyCode: Int64; let flags: CGEventFlags }
-let shortcuts: [Shortcut] = [
-    Shortcut(title: "⌥⌘R", keyCode: 15, flags: [.maskCommand, .maskAlternate]),   // default
-    Shortcut(title: "⌘R", keyCode: 15, flags: [.maskCommand]),                     // note: replaces browser Reload
-    Shortcut(title: "⇧⌘R", keyCode: 15, flags: [.maskCommand, .maskShift]),
-    Shortcut(title: "⌃⌘R", keyCode: 15, flags: [.maskCommand, .maskControl]),
-]
 let modifierMask: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate, .maskControl]
+
+struct Shortcut: Equatable {
+    let keyCode: Int64
+    let flags: CGEventFlags
+    static let `default` = Shortcut(keyCode: 15, flags: [.maskCommand, .maskAlternate])   // ⌥⌘R
+
+    static func == (l: Shortcut, r: Shortcut) -> Bool { l.keyCode == r.keyCode && l.flags.rawValue == r.flags.rawValue }
+
+    static let functionKeys: [Int64: String] = [122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6", 98: "F7",
+        100: "F8", 101: "F9", 109: "F10", 103: "F11", 111: "F12", 105: "F13", 107: "F14", 113: "F15", 106: "F16",
+        64: "F17", 79: "F18", 80: "F19", 90: "F20"]
+    static let specialKeys: [Int64: String] = [49: "Space", 36: "↩", 76: "⌤", 48: "⇥", 51: "⌫", 117: "⌦", 53: "⎋",
+        123: "←", 124: "→", 125: "↓", 126: "↑", 115: "↖", 119: "↘", 116: "⇞", 121: "⇟", 50: "`"]
+
+    /// e.g. "⌥⌘R", "⌃⇧Space", "F13". Must be called on the main thread.
+    var title: String {
+        var t = ""
+        if flags.contains(.maskControl) { t += "⌃" }
+        if flags.contains(.maskAlternate) { t += "⌥" }
+        if flags.contains(.maskShift) { t += "⇧" }
+        if flags.contains(.maskCommand) { t += "⌘" }
+        if let n = Shortcut.functionKeys[keyCode] ?? Shortcut.specialKeys[keyCode] { return t + n }
+        let latin = TISCopyCurrentASCIICapableKeyboardLayoutInputSource().takeRetainedValue()
+        if let data: CFData = prop(latin, kTISPropertyUnicodeKeyLayoutData),
+           let c = translate(data, keyCode: UInt16(keyCode), shift: false) { return t + String(c).uppercased() }
+        return t + "key \(keyCode)"
+    }
+
+    /// Why this combination can't be used, or nil if it's fine.
+    var problem: String? {
+        let isFunctionKey = Shortcut.functionKeys[keyCode] != nil
+        let strong = flags.intersection([.maskCommand, .maskControl, .maskAlternate])
+        if strong.isEmpty && !isFunctionKey {
+            return "Add ⌘, ⌃ or ⌥ — otherwise this key could no longer be typed. (F1–F20 work alone.)"
+        }
+        // LayoutSwap itself uses these; taking them would break copy/paste and more.
+        let reserved: [(Int64, CGEventFlags)] = [(8, .maskCommand), (9, .maskCommand), (7, .maskCommand), (6, .maskCommand),
+                                                 (0, .maskCommand), (12, .maskCommand), (13, .maskCommand), (48, .maskCommand),
+                                                 (49, .maskCommand)]
+        if reserved.contains(where: { $0.0 == keyCode && $0.1 == flags }) {
+            return "\(title) is a basic macOS shortcut. Please choose another one."
+        }
+        return nil
+    }
+
+    func save() {
+        defaults.set(Int(keyCode), forKey: Key.shortcutKey)
+        defaults.set(Int(flags.rawValue), forKey: Key.shortcutFlags)
+    }
+
+    static func load() -> Shortcut {
+        if defaults.object(forKey: Key.shortcutKey) != nil {
+            let s = Shortcut(keyCode: Int64(defaults.integer(forKey: Key.shortcutKey)),
+                             flags: CGEventFlags(rawValue: UInt64(defaults.integer(forKey: Key.shortcutFlags))).intersection(modifierMask))
+            if s.problem == nil { return s }
+        }
+        // Version 1.0 stored a choice from a fixed list.
+        let legacy: [Shortcut] = [.default, Shortcut(keyCode: 15, flags: .maskCommand),
+                                  Shortcut(keyCode: 15, flags: [.maskCommand, .maskShift]),
+                                  Shortcut(keyCode: 15, flags: [.maskCommand, .maskControl])]
+        if defaults.object(forKey: Key.legacyShortcut) != nil {
+            let i = defaults.integer(forKey: Key.legacyShortcut)
+            if legacy.indices.contains(i) { return legacy[i] }
+        }
+        return .default
+    }
+}
+
 
 // MARK: - Posting keys / clipboard
 
@@ -242,7 +303,10 @@ let terminalApps: Set<String> = ["com.apple.Terminal", "com.googlecode.iterm2", 
 // MARK: - Settings
 
 let defaults = UserDefaults.standard
-enum Key { static let first = "firstLayout", second = "secondLayout", shortcut = "shortcut", welcomed = "welcomed" }
+enum Key {
+    static let first = "firstLayout", second = "secondLayout", welcomed = "welcomed"
+    static let shortcutKey = "shortcutKeyCode", shortcutFlags = "shortcutFlags", legacyShortcut = "shortcut"
+}
 
 // MARK: - App
 
@@ -251,7 +315,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var layouts: [Layout] = []
     var first: Layout?, second: Layout?
     var converter: Converter?
-    var shortcut: Shortcut { shortcuts[min(max(defaults.integer(forKey: Key.shortcut), 0), shortcuts.count - 1)] }
+    var shortcut = Shortcut.load()
+    /// True while the "Change Shortcut" window is waiting for a key combination.
+    var recordingShortcut = false
 
     let queue = DispatchQueue(label: "layoutswap")
     var busy = false
@@ -263,8 +329,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var justConverted = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // New menu bar icons go to the far left, where a full menu bar or an organizer app hides them.
+        // Start near the system icons on the right instead; after a ⌘-drag macOS remembers the spot.
+        let positionKey = "NSStatusItem Preferred Position LayoutSwapMenu"
+        if defaults.object(forKey: positionKey) == nil { defaults.set(300, forKey: positionKey) }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.autosaveName = "LayoutSwapMenu"        // keeps the position if you ⌘-drag the icon
+        statusItem.autosaveName = "LayoutSwapMenu"
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
@@ -381,15 +451,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(addLang)
         menu.addItem(.separator())
 
-        let sc = NSMenuItem(title: "Shortcut", action: nil, keyEquivalent: "")
-        let scMenu = NSMenu()
-        for (i, s) in shortcuts.enumerated() {
-            let item = NSMenuItem(title: s.title, action: #selector(pickShortcut(_:)), keyEquivalent: "")
-            item.target = self; item.tag = i
-            item.state = s.title == shortcut.title ? .on : .off
-            scMenu.addItem(item)
-        }
-        sc.submenu = scMenu
+        let sc = NSMenuItem(title: "Change Shortcut… (now \(shortcut.title))", action: #selector(changeShortcut), keyEquivalent: "")
+        sc.target = self
         menu.addItem(sc)
 
         let login = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -437,7 +500,63 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reloadLayouts()
     }
 
-    @objc func pickShortcut(_ sender: NSMenuItem) { defaults.set(sender.tag, forKey: Key.shortcut) }
+    /// Asks the user to press the key combination they want.
+    @objc func changeShortcut() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Press your new shortcut"
+        alert.informativeText = "Use any key together with ⌘, ⌃ or ⌥ — or a function key (F1–F20) on its own."
+        let label = NSTextField(labelWithString: shortcut.title)
+        label.font = .systemFont(ofSize: 26, weight: .semibold)
+        label.alignment = .center
+        label.frame = NSRect(x: 0, y: 0, width: 300, height: 64)
+        label.maximumNumberOfLines = 3
+        label.lineBreakMode = .byWordWrapping
+        alert.accessoryView = label
+        let save = alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: "Reset to \(Shortcut.default.title)")
+        save.isEnabled = false
+
+        var picked: Shortcut?
+        recordingShortcut = true
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            let code = Int64(event.keyCode)
+            if mods.isEmpty && (code == 53 || code == 36 || code == 76) { return event }   // Esc / Return: buttons
+            var flags: CGEventFlags = []
+            if mods.contains(.command) { flags.insert(.maskCommand) }
+            if mods.contains(.control) { flags.insert(.maskControl) }
+            if mods.contains(.option) { flags.insert(.maskAlternate) }
+            if mods.contains(.shift) { flags.insert(.maskShift) }
+            let candidate = Shortcut(keyCode: code, flags: flags)
+            if let problem = candidate.problem {
+                picked = nil
+                label.font = .systemFont(ofSize: 13)
+                label.textColor = .systemRed
+                label.stringValue = problem
+                save.isEnabled = false
+            } else {
+                picked = candidate
+                label.font = .systemFont(ofSize: 26, weight: .semibold)
+                label.textColor = .labelColor
+                label.stringValue = candidate.title
+                save.isEnabled = true
+            }
+            return nil                                                   // don't let the alert handle it
+        }
+        let result = alert.runModal()
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        recordingShortcut = false
+
+        switch result {
+        case .alertFirstButtonReturn: if let p = picked { shortcut = p }
+        case .alertThirdButtonReturn: shortcut = .default
+        default: return
+        }
+        shortcut.save()
+        log("shortcut set to \(shortcut.title)")
+    }
 
     @objc func toggleLogin() {
         do {
@@ -469,6 +588,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         2.  Pick your two languages from the \(statusItem.button?.title ?? "⇄") menu in the menu bar. \
         Any keyboard languages you have added in System Settings › Keyboard can be used.
         3.  Press \(shortcut.title) right after typing, or select text first. Press it again to undo.
+            Prefer another shortcut? Choose "Change Shortcut…" in the menu and press any combination.
 
         Works in any app, including Terminal and SSH sessions.
         Can't see the icon? Open \(appName) again from Applications and its menu appears next to the pointer.
@@ -498,6 +618,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                 eventsOfInterest: mask, callback: { _, type, event, ctx in
             let app = Unmanaged<App>.fromOpaque(ctx!).takeUnretainedValue()
+            if app.recordingShortcut { return Unmanaged.passUnretained(event) }
             if app.isShortcut(type, event) {
                 if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
                     DispatchQueue.main.async { app.trigger(source: "shortcut") }
