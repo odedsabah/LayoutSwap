@@ -38,6 +38,25 @@ func isControl(_ c: Character) -> Bool {
     c.isWhitespace || c.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F || (0xF700...0xF8FF).contains($0.value) }
 }
 
+/// Model output made safe to type: no escape sequences or other control characters, and in a
+/// terminal no line breaks or tabs either, so a translation can never press Return or run anything.
+func sanitizeOutput(_ s: String, singleLine: Bool) -> String {
+    var out = String.UnicodeScalarView()
+    for u in s.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars {
+        switch u.value {
+        case 0x0A, 0x0D, 0x0B, 0x0C, 0x85, 0x2028, 0x2029:
+            out.append(singleLine ? " " : "\n")
+        case 0x09:
+            out.append(singleLine ? " " : u)
+        case 0x00..<0x20, 0x7F, 0x80...0x9F:
+            continue
+        default:
+            out.append(u)
+        }
+    }
+    return String(out)
+}
+
 /// The character a key produces in a layout (no modifiers, or Shift).
 func translate(_ data: CFData, keyCode: UInt16, shift: Bool) -> Character? {
     let layout = unsafeBitCast(CFDataGetBytePtr(data), to: UnsafePointer<UCKeyboardLayout>.self)
@@ -1701,7 +1720,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         self.typed == all && NSWorkspace.shared.frontmostApplication == front
                     }
                     guard unchanged else { log("translate: text changed while waiting — skipped"); NSSound.beep(); return }
-                    let result = inTerminal ? out.replacingOccurrences(of: "\n", with: " ") : out
+                    let result = sanitizeOutput(out, singleLine: inTerminal)
                     replaceTyped(recent, with: result, ctx, inTerminal: inTerminal) { self.pasteText($0, ctx) }
                     DispatchQueue.main.async { self.typed = Array(all.dropLast(recent.count)) + Array(result); self.undo = nil }
                     if let layout { switchTo(layout) }
@@ -1723,7 +1742,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         self.popup.onReplace = { [weak self] result in
                             guard let self else { return }
                             let fresh = KeyboardContext()
-                            self.queue.async { usleep(150_000); self.pasteText(result, fresh) }
+                            let safe = sanitizeOutput(result, singleLine: false)
+                            self.queue.async { usleep(150_000); self.pasteText(safe, fresh) }
                         }
                         self.popup.showResult(out, header: "\(languageName(from)) → \(languageName(to))",
                                               canReplace: canReplace)
