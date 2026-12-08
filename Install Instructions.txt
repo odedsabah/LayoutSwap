@@ -1,0 +1,31 @@
+LayoutSwap — fix text typed in the wrong keyboard language
+==========================================================
+
+INSTALL
+1. Drag LayoutSwap into the Applications folder.
+2. Open Applications and double-click LayoutSwap.
+   macOS will say it can't verify the app (it isn't from the App Store).
+   Click "Done", then open System Settings › Privacy & Security,
+   scroll down and click "Open Anyway" next to LayoutSwap, and confirm.
+3. When asked, allow Accessibility access:
+   System Settings › Privacy & Security › Accessibility › turn on LayoutSwap.
+
+CHOOSE YOUR LANGUAGES
+Click the ⇄ icon in the menu bar (for example "EN⇄HE"):
+  • First Language / Second Language — any keyboard you've added.
+  • Need another language? "Add Keyboard Languages…" opens
+    System Settings › Keyboard › Input Sources.
+  • Shortcut — ⌘R by default; ⌥⌘R, ⇧⌘R or ⌃⌘R if ⌘R clashes with an app.
+
+USE
+  • Typed in the wrong language? Press ⌘R. The text is re-typed in the
+    other language and your keyboard switches.
+  • Press ⌘R again to undo.
+  • For older text: select it first, then press ⌘R.
+  • Works in every app, including Terminal and SSH sessions.
+
+Note: ⌘R normally reloads pages in browsers. While LayoutSwap is running,
+⌘R converts text instead. Pick another shortcut in the menu to keep Reload.
+
+UNINSTALL
+Quit LayoutSwap from its menu and move it from Applications to the Trash.
