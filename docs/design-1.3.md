@@ -187,3 +187,21 @@ Decided during the build:
   (it would translate for any caller with the user's saved key) and `--install-update`.
   Still in every build: the previews (`--orb-sheet`, `--island-sheet`, `--window-shots`,
   `--icon-choices`, `--icon`), `--convert`, `--layouts`, `--check-update` and `--verify-update`.
+
+### 1.3.1
+
+- **A selection next to an empty field.** The terminal pane of an editor (VS Code and other
+  apps built on xterm.js) keeps keyboard focus in a hidden, empty text field, while the text
+  the user selects is drawn outside it. Translate used to stop at "nothing before the cursor".
+  Now, when the focused field has nothing before the cursor, it looks for a selection by
+  copying, and shows the translation in the island with Copy only: the selection is not in
+  the field, so there is nothing to replace.
+- **The answer comes between tags, not as JSON.** The text is sent between `<text>` tags and
+  the model answers `<translation>…</translation>`. With JSON output a model that forgot to
+  escape a quote (מנכ"ל, `"name": value`) ended the JSON text there and the rest of the
+  translation was silently lost. An answer without the tags is not a translation (the model
+  answered the text instead): it is asked for once more and then reported as an error, never
+  typed into a field.
+- **The instructions say more plainly what to translate.** A notice that mentions a setting or
+  a file name was often given back untranslated because it looked like code.
+- **The log is written under a lock.** Lines from two threads could overwrite each other.

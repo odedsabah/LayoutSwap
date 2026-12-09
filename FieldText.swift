@@ -74,6 +74,13 @@ enum Focus {
     case none                   // the app shares nothing
 }
 
+/// For the log: what kind of element this is (its role and, in web content, its CSS classes). Never its text.
+func describeElement(_ el: AXUIElement) -> String {
+    let role = axString(el, kAXRoleAttribute as String) ?? "?"
+    let classes = (axAttr(el, "AXDOMClassList") as? [String])?.joined(separator: ".") ?? ""
+    return classes.isEmpty ? role : "\(role) .\(classes)"
+}
+
 func focusedField() -> Focus {
     if IsSecureEventInputEnabled() { return .secure }
     guard let el = focusedElement() else { return .none }
