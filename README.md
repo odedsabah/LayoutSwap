@@ -38,16 +38,22 @@ translation in a small black island that grows out of the Mac's camera notch.
   You bring the API key and choose the model; fast models are recommended in the settings.
 - **Translate in place.** With the cursor in a text field and nothing selected, Translate
   replaces what you wrote there, even if you wrote it an hour ago.
+- **Dictate.** Hold ⌃⌥D and speak in either of your two languages; let go, and what you said
+  is written in the other one, where your cursor is. LayoutSwap works out by itself which of
+  the two you spoke. (Or tap the shortcut, speak, and tap again.)
 - **The island.** While LayoutSwap works, a thinking orb appears in the notch (or just under the
   menu bar on screens without one). Translations of read-only text and any problem show up
   there too, never in a window that takes the keyboard away from the app you are in.
-- **Your shortcuts, your choice.** Convert is ⌥⌘R and Translate is ⌥⌘T by default; in
+- **Your shortcuts, your choice.** Convert is ⌥⌘R, Translate is ⌥⌘T and Dictate is ⌃⌥D by default; in
   **Settings › Shortcuts** click one and press any combination you like (with ⌘, ⌃ or ⌥, or a
   function key F1–F20 on its own).
 - **Updates itself.** Once a day it asks GitHub for the newest version number; **Update**
   downloads the new version, checks that it was signed by the same developer, and restarts.
 - Universal app (Apple Silicon + Intel), macOS 13 or later. No tracking. Converting never uses
   the network; translating sends only the text you translate, only to the provider you chose.
+  Dictation is recognized by macOS itself — on your Mac for the languages it has on the device
+  (Settings › General says which, and how to get the others), otherwise by Apple — and only the recognized words go to
+  your provider. LayoutSwap keeps no recording.
 
 ## Install
 
@@ -134,12 +140,22 @@ macOS asks for your Mac password so LayoutSwap can read the key, choose **Always
   still in the field — in a chat, Enter may already have sent them. Press the shortcut again
   right away to undo. If every word is already correct it just beeps; select the text to force it.
 - **Translate:** it sends that text to your provider and asks for the translation only
-  (structured output: the answer must be `{"translation": "…"}`), then replaces the text the
+  (between `<translation>` tags), then replaces the text the
   same way. If you click elsewhere or keep typing while it waits, nothing is replaced.
 - **Translate, nothing typed recently:** it reads the focused text field through Accessibility,
   selects exactly the text it read, and writes the translation over it (one ⌘Z undoes it). In
   web pages and Electron apps it pastes instead, then checks that the field really changed; if
   not, the translation is shown in the island with **Copy**.
+- **Dictate:** the microphone is on only between pressing the shortcut and letting go (two
+  minutes at most; Esc cancels). macOS's speech recognizer listens in the language you spoke
+  last (the first time: your keyboard's) and shows the words in the island as they come. macOS
+  runs one recognizer at a time, so when you stop, the first seconds of the recording are
+  played to the recognizer of your other language; each says how sure it was of its words, and
+  the surer one is the language you spoke (if that is the second one, it hears the whole
+  recording). The words are translated like any other text and pasted, as one line, into the
+  text field that has the cursor. With no text field in focus — or if you switched apps
+  meanwhile — the translation is shown in the island with **Copy** and **Paste**. Password
+  fields are never written to. macOS asks once for the microphone and for speech recognition.
 - **Nothing typed recently:** it copies the selection (or the line up to the cursor), converts
   it, pastes it back, and restores your clipboard.
 - **Languages without a macOS spelling dictionary** are converted as a whole, as before.

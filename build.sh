@@ -27,12 +27,12 @@ DEFS=()
 [[ "$1" == test ]] && DEFS=(-D DEBUG)
 for arch in arm64 x86_64; do
   swiftc $VFS $DEFS -O -swift-version 5 -target $arch-apple-macos13.0 $SRC -o build/tmp/LayoutSwap-$arch \
-    -framework Cocoa -framework Carbon -framework ServiceManagement
+    -framework Cocoa -framework Carbon -framework ServiceManagement -framework Speech -framework AVFoundation
 done
 lipo -create build/tmp/LayoutSwap-arm64 build/tmp/LayoutSwap-x86_64 -output $APP/Contents/MacOS/LayoutSwap
 
 # A build that can be installed or shared must not carry the test hooks.
-if [[ "$1" != test ]] && strings -a $APP/Contents/MacOS/LayoutSwap | grep -q "debugTargetBundle\|debugFakeTranslation\|debugSnapshotDir\|a background test never"; then
+if [[ "$1" != test ]] && strings -a $APP/Contents/MacOS/LayoutSwap | grep -q "debugTargetBundle\|debugFakeTranslation\|debugSnapshotDir\|a background test never\|speech-test results"; then
   echo "error: test hooks found in a release build" >&2; exit 1
 fi
 

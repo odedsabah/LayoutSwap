@@ -15,6 +15,7 @@ import Cocoa
 import Carbon
 import ServiceManagement
 import Security
+import Speech
 
 let appName = "LayoutSwap"
 
@@ -246,6 +247,7 @@ struct Shortcut: Equatable {
     let flags: CGEventFlags
     static let `default` = Shortcut(keyCode: 15, flags: [.maskCommand, .maskAlternate])   // ⌥⌘R
     static let translateDefault = Shortcut(keyCode: 17, flags: [.maskCommand, .maskAlternate])  // ⌥⌘T
+    static let dictateDefault = Shortcut(keyCode: 2, flags: [.maskControl, .maskAlternate])     // ⌃⌥D
 
     static func == (l: Shortcut, r: Shortcut) -> Bool { l.keyCode == r.keyCode && l.flags.rawValue == r.flags.rawValue }
 
@@ -291,9 +293,20 @@ struct Shortcut: Equatable {
         return nil
     }
 
-    func save(translate: Bool = false) {
-        defaults.set(Int(keyCode), forKey: translate ? Key.translateKey : Key.shortcutKey)
-        defaults.set(Int(flags.rawValue), forKey: translate ? Key.translateFlags : Key.shortcutFlags)
+    /// which: 0 = Convert, 1 = Translate, 2 = Dictate.
+    func save(_ which: Int) {
+        defaults.set(Int(keyCode), forKey: [Key.shortcutKey, Key.translateKey, Key.dictateKey][which])
+        defaults.set(Int(flags.rawValue), forKey: [Key.shortcutFlags, Key.translateFlags, Key.dictateFlags][which])
+    }
+
+    static func loadDictate() -> Shortcut {
+        let taken = [load(), loadTranslate()]
+        if defaults.object(forKey: Key.dictateKey) != nil {
+            let s = Shortcut(keyCode: Int64(defaults.integer(forKey: Key.dictateKey)),
+                             flags: CGEventFlags(rawValue: UInt64(defaults.integer(forKey: Key.dictateFlags))).intersection(modifierMask))
+            if s.problem == nil && !taken.contains(s) { return s }
+        }
+        return taken.contains(.dictateDefault) ? Shortcut(keyCode: 2, flags: [.maskControl, .maskAlternate, .maskCommand]) : .dictateDefault
     }
 
     static func loadTranslate() -> Shortcut {
@@ -405,8 +418,18 @@ func selectedTextViaAX() -> String? {
     return t
 }
 
+/// Whether an app is built on Electron (Slack, Claude, VS Code…). In Slack and Claude a ⌘C or ⌘V that
+/// LayoutSwap presses was seen to do nothing, so these apps are written to in other ways.
+func isElectron(_ app: NSRunningApplication?) -> Bool {
+    guard let url = app?.bundleURL else { return false }
+    return FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework").path)
+}
+
 /// Presses the frontmost app's Copy menu item (the one with the ⌘C shortcut) through Accessibility.
-func pressMenuCopy() -> Bool {
+func pressMenuCopy() -> Bool { pressMenuItem("C") }
+
+/// Presses the frontmost app's menu item that has ⌘ + `key` as its shortcut ("V": Paste).
+func pressMenuItem(_ key: String) -> Bool {
     guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
     let appEl = AXUIElementCreateApplication(pid)
     func children(_ el: AXUIElement) -> [AXUIElement] {
@@ -421,7 +444,7 @@ func pressMenuCopy() -> Bool {
             for item in children(menu) {
                 var ch: CFTypeRef?, mods: CFTypeRef?
                 guard AXUIElementCopyAttributeValue(item, kAXMenuItemCmdCharAttribute as CFString, &ch) == .success,
-                      (ch as? String)?.uppercased() == "C",
+                      (ch as? String)?.uppercased() == key,
                       AXUIElementCopyAttributeValue(item, kAXMenuItemCmdModifiersAttribute as CFString, &mods) == .success,
                       (mods as? Int) == 0 else { continue }
                 return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
@@ -545,6 +568,7 @@ enum Key {
     static let first = "firstLayout", second = "secondLayout", welcomed = "welcomed"
     static let shortcutKey = "shortcutKeyCode", shortcutFlags = "shortcutFlags", legacyShortcut = "shortcut"
     static let translateKey = "translateKeyCode", translateFlags = "translateFlags"
+    static let dictateKey = "dictateKeyCode", dictateFlags = "dictateFlags", lastSpoken = "lastSpokenLanguage"
     static let provider = "translateProvider", baseURL = "translateBaseURL"
     static func model(_ p: Provider) -> String { "translateModel.\(p.rawValue)" }
 }
@@ -830,6 +854,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var converter: Converter?
     var shortcut = Shortcut.load()
     var translateShortcut = Shortcut.loadTranslate()
+    var dictateShortcut = Shortcut.loadDictate()
+    // Dictation (DictateFlow.swift). Main thread only.
+    var dictateState = DictateState.idle
+    var dictateKeyHeld = false, dictateSecondPress = false, dictateStopOnStart = false
+    var dictateDownAt = Date.distantPast
+    var dictateCap: Timer?
+    /// The language spoken last time ("he"): it listens live next time.
+    var lastSpoken = defaults.string(forKey: Key.lastSpoken)
     /// True while the "Change Shortcut" window is waiting for a key combination.
     var recordingShortcut = false
 
@@ -846,6 +878,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var signalSources: [DispatchSourceSignal] = []
     /// The Settings and Welcome windows.
     let windows = Windows()
+    var speechPlacesFor = "", speechPlacesAt = Date.distantPast, speechPlacesNow: [SpeechPlace] = []
     var recordMonitor: Any?
     var askedForAccess = false
 
@@ -1022,6 +1055,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let tr = menuItem("Translate Now", "character.bubble", #selector(translateNow), enabled: converter != nil)
         show(translateShortcut, on: tr)
         menu.addItem(tr)
+        let dictating = dictateState != .idle
+        let di = menuItem(dictating ? "Finish Dictation" : "Dictate", dictating ? "stop.circle" : "mic", #selector(dictateNow), enabled: converter != nil)
+        show(dictateShortcut, on: di)
+        menu.addItem(di)
         menu.addItem(.separator())
 
         var pair = "Languages"
@@ -1137,8 +1174,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         put(\.layouts, layouts.map { LayoutChoice(id: $0.id, name: $0.name) })
         put(\.firstID, first?.id ?? "")
         put(\.secondID, second?.id ?? "")
-        put(\.shortcutTitles, [shortcut.title, translateShortcut.title])
-        put(\.shortcutIsDefault, [shortcut == .default, translateShortcut == .translateDefault])
+        put(\.shortcutTitles, [shortcut.title, translateShortcut.title, dictateShortcut.title])
+        put(\.shortcutIsDefault, [shortcut == .default, translateShortcut == .translateDefault, dictateShortcut == .dictateDefault])
+        put(\.speech, speechPlaces())
         put(\.loginOn, SMAppService.mainApp.status == .enabled)
         put(\.trusted, AXIsProcessTrusted())
         put(\.provider, Provider.current)
@@ -1155,14 +1193,29 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.typingModel = !p.models.isEmpty && !p.models.contains(p.model)
     }
 
-    func setShortcut(_ s: Shortcut, translate: Bool) {
-        if translate { translateShortcut = s } else { shortcut = s }
-        s.save(translate: translate)
-        log("\(translate ? "translate" : "convert") shortcut set to \(s.title)")
+    static let shortcutNames = ["Convert", "Translate", "Dictate"]
+    var shortcuts: [Shortcut] { [shortcut, translateShortcut, dictateShortcut] }
+
+    /// which: 0 = Convert, 1 = Translate, 2 = Dictate.
+    func setShortcut(_ s: Shortcut, which: Int) {
+        switch which { case 0: shortcut = s; case 1: translateShortcut = s; default: dictateShortcut = s }
+        s.save(which)
+        log("\(App.shortcutNames[which].lowercased()) shortcut set to \(s.title)")
         refreshWindows()
     }
 
-    /// Waits for the next key combination typed in the Settings window. which: 0 = Convert, 1 = Translate.
+    /// Where each of the two languages is recognized, for the Settings window. Looked up again
+    /// every few seconds while the window is open, so a language macOS has just downloaded shows up.
+    func speechPlaces() -> [SpeechPlace] {
+        guard let a = first, let b = second else { return [] }
+        if speechPlacesFor == a.id + b.id, Date().timeIntervalSince(speechPlacesAt) < 5 { return speechPlacesNow }
+        speechPlacesNow = [a, b].map { SpeechPlace(id: $0.id, name: languageName($0), place: Dictation.place(for: $0.lang)) }
+        speechPlacesFor = a.id + b.id
+        speechPlacesAt = Date()
+        return speechPlacesNow
+    }
+
+    /// Waits for the next key combination typed in the Settings window. which: 0 = Convert, 1 = Translate, 2 = Dictate.
     func startRecording(_ which: Int) {
         stopRecording()
         recordingShortcut = true                     // the key recorder lets every key through meanwhile
@@ -1191,16 +1244,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if mods.contains(.option) { flags.insert(.maskAlternate) }
         if mods.contains(.shift) { flags.insert(.maskShift) }
         let candidate = Shortcut(keyCode: code, flags: flags)
-        let other = which == 1 ? shortcut : translateShortcut
-        let taken = candidate == other
-            ? (which == 1 ? "\(candidate.title) is already your Convert shortcut."
-                          : "\(candidate.title) is already your Translate shortcut.")
-            : nil
+        let taken = shortcuts.indices.first { $0 != which && shortcuts[$0] == candidate }
+            .map { "\(candidate.title) is already your \(App.shortcutNames[$0]) shortcut." }
         if let problem = candidate.problem ?? taken {
             windows.model.shortcutProblem = problem  // still recording: the user can try another combination
             return nil
         }
-        setShortcut(candidate, translate: which == 1)
+        setShortcut(candidate, which: which)
         stopRecording()
         return nil
     }
@@ -1221,6 +1271,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         a.pickLayout = { [weak self] which, id in self?.pickLayout(which, id) }
         a.openKeyboardSettings = { [weak self] in self?.openKeyboardSettings() }
+        a.openDictationSettings = { [weak self] in self?.openDictationSettings() }
         a.openAccessibility = { [weak self] in self?.openAccessibility() }
         a.askAccessibility = { [weak self] in
             guard let self else { return }
@@ -1236,13 +1287,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.resetShortcut = { [weak self] which in
             guard let self else { return }
             self.stopRecording()
-            let fallback = which == 1 ? Shortcut.translateDefault : Shortcut.default
-            if fallback == (which == 1 ? self.shortcut : self.translateShortcut) {
-                m.shortcutProblem = "\(fallback.title) is already your other shortcut."
+            let fallback = [Shortcut.default, .translateDefault, .dictateDefault][which]
+            if let other = self.shortcuts.indices.first(where: { $0 != which && self.shortcuts[$0] == fallback }) {
+                m.shortcutProblem = "\(fallback.title) is already your \(App.shortcutNames[other]) shortcut."
                 return
             }
             m.shortcutProblem = nil
-            self.setShortcut(fallback, translate: which == 1)
+            self.setShortcut(fallback, which: which)
         }
 
         a.setProvider = { [weak self] p in
@@ -1338,6 +1389,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
             if app.recordingShortcut { return Unmanaged.passUnretained(event) }
+            if app.dictateKey(type, event) { return nil }
             if let which = app.matchShortcut(type, event) {
                 if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
                     DispatchQueue.main.async {
@@ -1462,7 +1514,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         log("retype(\(mode)): \(recent.count) chars\(recent.contains("\n") ? " (multi-line)" : "") -> \(target?.id ?? "same keyboard")")
-        replaceTyped(recent, with: result, ctx, inTerminal: inTerminal) { self.pasteText($0, ctx) }
+        replaceTyped(recent, with: result, ctx, inTerminal: inTerminal) { self.writeText($0, ctx) }
         if recent.contains("\n") {
             usleep(100_000)
             log("multi-line: result \(confirmBeforeCursor(result) == nil ? "verified" : "NOT verified") in the field")
@@ -1617,7 +1669,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         return
                     }
                     let result = sanitizeOutput(out, singleLine: inTerminal)
-                    replaceTyped(recent, with: result, ctx, inTerminal: inTerminal) { self.pasteText($0, ctx) }
+                    replaceTyped(recent, with: result, ctx, inTerminal: inTerminal) { self.writeText($0, ctx) }
                     DispatchQueue.main.async { self.typed = Array(all.dropLast(recent.count)) + Array(result); self.undo = nil }
                     if let layout { switchTo(layout) }
                     island.done(translated)
@@ -1681,10 +1733,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     // through copy: paste the translation over it if it is still what is selected.
                     if selectionIsEditable, text.count <= fieldHardLimit,
                        NSWorkspace.shared.frontmostApplication == front, grabSelection(ctx) == text {
-                        pasteText(sanitizeOutput(out, singleLine: false), ctx)
+                        let how = writeText(sanitizeOutput(out, singleLine: false), ctx)
                         if let layout { switchTo(layout) }
                         island.done(translated)
-                        log("translate: selection in a text field replaced (pasted), "
+                        log("translate: selection in a text field replaced (\(how)), "
                             + "\(String(format: "%.1f", Date().timeIntervalSince(started)))s from key press")
                         return
                     }
@@ -1693,7 +1745,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         guard let self else { return }
                         let fresh = KeyboardContext()
                         let safe = sanitizeOutput(out, singleLine: false)
-                        self.queue.async { usleep(150_000); self.pasteText(safe, fresh) }
+                        self.queue.async { usleep(150_000); self.writeText(safe, fresh) }
                     }
                     log("translate: shown for \(text.count) selected chars (replace \(canReplace ? "offered" : "not offered"))")
                 }
@@ -1773,12 +1825,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     #if DEBUG
                     if debugTargetPID != nil { log("translate: direct write not used; a background test never pastes"); island.dismiss(); return }
                     #endif
-                    pasteText(safe, ctx)
+                    how = writeText(safe, ctx)
                     if let f = read, let before, !pasteLanded(f, before: before) {
                         // Drop our selection, so the next key the user presses does not type over their text.
                         if byKeyboard { press(kRight) }
                         else if !f.selection { _ = axSelect(f.element, NSRange(location: f.cursor, length: 0)) }
-                        log("translate: the paste did not reach the field — showing the translation instead")
+                        log("translate: the text (\(how)) did not reach the field in \(front?.bundleIdentifier ?? "?") — showing the translation instead")
                         island.result(out, header: header(layout), canReplace: false)
                         return
                     }
@@ -1791,18 +1843,41 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Paste longer text instead of typing it key by key.
-    func pasteText(_ text: String, _ ctx: KeyboardContext) {
+    /// Puts text at the cursor (over the selection, if there is one) and says how, for the log.
+    ///
+    /// In Slack and Claude (Electron apps) a ⌘V that LayoutSwap presses was seen to do nothing, so
+    /// a paste never arrives there. In Electron apps a single line is typed, as Convert types, and
+    /// anything longer goes through the app's own Edit › Paste (see `pasteText`). Everywhere
+    /// else the text is pasted as before.
+    @discardableResult
+    func writeText(_ text: String, _ ctx: KeyboardContext) -> String {
+        let plain = !text.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F || $0.value == 0x2028 || $0.value == 0x2029 }
+        if plain, text.count <= 400, isElectron(NSWorkspace.shared.frontmostApplication) {
+            waitForModifiersReleased()
+            typeText(text)
+            return "typed"
+        }
+        return pasteText(text, ctx)
+    }
+
+    /// Paste longer text instead of typing it key by key. Says how, for the log.
+    @discardableResult
+    func pasteText(_ text: String, _ ctx: KeyboardContext) -> String {
         let pb = NSPasteboard.general
         let saved = snapshot(pb)
-        if !ctx.currentIsAscii { DispatchQueue.main.sync { _ = TISSelectInputSource(ctx.latin) }; usleep(60_000) }
         pb.clearContents()
         pb.setString(text, forType: .string)
         let ours = pb.changeCount
-        press(kV, .maskCommand)
+        // An Electron app does take a paste from its own menu.
+        let byMenu = isElectron(NSWorkspace.shared.frontmostApplication) && pressMenuItem("V")
+        if !byMenu {
+            if !ctx.currentIsAscii { DispatchQueue.main.sync { _ = TISSelectInputSource(ctx.latin) }; usleep(60_000) }
+            press(kV, .maskCommand)
+        }
         usleep(350_000)
         if pb.changeCount == ours { pb.clearContents(); if !saved.isEmpty { pb.writeObjects(saved) } }
-        if !ctx.currentIsAscii { DispatchQueue.main.async { _ = TISSelectInputSource(ctx.current) } }
+        if !byMenu, !ctx.currentIsAscii { DispatchQueue.main.async { _ = TISSelectInputSource(ctx.current) } }
+        return byMenu ? "pasted by the app's menu" : "pasted"
     }
 }
 
@@ -1813,6 +1888,9 @@ func arg(_ name: String) -> String? { args.firstIndex(of: name).flatMap { $0 + 1
 
 if let path = arg("--orb-sheet") {                   // a still picture of every orb figure, for checking the design
     exit(MainActor.assumeIsolated { renderOrbSheet(to: path, at: Double(arg("--at") ?? "") ?? 2, light: args.contains("--light")) } ? 0 : 1)
+}
+if let path = arg("--listen-sheet") {                // a still picture of the three listening figures
+    exit(MainActor.assumeIsolated { renderListenSheet(to: path) } ? 0 : 1)
 }
 if let path = arg("--island-sheet") {                // a still picture of every island state
     exit(MainActor.assumeIsolated { renderIslandSheet(to: path) } ? 0 : 1)
@@ -1845,7 +1923,16 @@ if let secs = arg("--island-demo") {                 // show the working island 
         }
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + before) {
-        Island.shared.working(.translating)
+        if args.contains("--listening") {            // the listening figure, moved by a made-up voice
+            Island.shared.listening()
+            let began = Date()
+            let words = "one two three four five six seven eight nine ten eleven twelve".components(separatedBy: " ")
+            Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
+                let t = Date().timeIntervalSince(began)
+                micLevel = Float(max(0, 0.5 + 0.45 * sin(t * 3.1) * sin(t * 1.3)))
+                Island.shared.heard(words.prefix(Int(t * 2.5)).joined(separator: " "))
+            }
+        } else { Island.shared.working(.translating) }
         DispatchQueue.main.asyncAfter(deadline: .now() + length) {
             let report = FrameProbe.shared.stop() ?? "nothing measured"
             print(report); log("island demo: \(report)")
@@ -1873,6 +1960,10 @@ if let path = arg("--verify-update") {               // would this copy of the a
     print("accepted"); exit(0)
 }
 #if DEBUG
+if let folder = arg("--speech-test") {                // test builds only: --speech-test FOLDER --out FILE [--languages he,en]
+    runSpeechTest(folder: folder, languages: (arg("--languages") ?? "he,en").components(separatedBy: ","),
+                  out: arg("--out") ?? "/dev/null")
+}
 if let target = arg("--install-update") {            // test builds only: --install-update TARGET.app --feed URL (replaces TARGET, with every check)
     guard let feed = arg("--feed").flatMap({ URL(string: $0) }) else { print("needs --feed URL"); exit(1) }
     switch UpdateFeed.fetch(feed, anyHost: true) {

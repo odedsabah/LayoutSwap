@@ -220,3 +220,73 @@ Decided during the build:
   working island and prints the same line; with `--closed-settings` (and `--minimize`,
   `--keep-open`, `--reopen`, `--pane NAME`) or `--closed-welcome` it first opens and closes
   that window, which is how the stutter was reproduced.
+
+### 1.4 — Dictate
+
+Speak instead of typing: hold a shortcut, say something in one of the two languages, and the
+translation into the other one is written where the cursor is.
+
+- **Which language was spoken** is decided by the recognizers themselves. The plan was to run
+  both languages on the microphone at once; tried on recordings, macOS serves only one
+  on-device recognizer at a time (the other reports "No speech detected"). So the likelier
+  language — the one spoken last time, else the keyboard's — listens live, the sound is kept in
+  memory, and after the key is let go the first six seconds are played to the other language.
+  Each final answer carries a confidence per word; the higher average wins. Within 0.1 of each
+  other (a Hebrew sentence full of English terms), a language with its own alphabet wins if its
+  recognizer wrote at least 70% in that alphabet; otherwise the live language keeps it. If the
+  second language wins and the recording is longer than six seconds, it hears all of it.
+  On 21 synthesized recordings (one word to 20 seconds, Hebrew, English, mixed, with pauses and
+  with silence first), in both
+  orders, the right language was picked every time speech was recognized at all; the second
+  pass answered within 0.1–2.6 s. With a real voice it is less sure: in two of the first eight
+  dictations the Hebrew recognizer reported "No speech detected" (also when played the
+  recording again) and English won with one to three words at 0.24–0.30. Whether those were
+  wrong picks or not is not known — the log records each language's word count and confidence
+  and the pick, never the words. So when every other language heard nothing and the winner's
+  confidence is under 0.4, the translation is shown in the island with Paste instead of being
+  typed into what the user is writing, and the language is not remembered as the last spoken.
+- **Pauses.** After a silence of a second or two the on-device recognizer closes the sentence
+  (a result that carries `speechRecognitionMetadata`, and the only kind before the final one
+  that carries confidences) and starts its transcript again from nothing. Keeping only the
+  latest transcript lost everything said before a pause, so closed sentences are collected and
+  their confidences averaged together. For the same reason the six-second sample for the other
+  language starts where the sound first rises above room noise, not at the start of the
+  recording — otherwise someone who taps, thinks, and then speaks gives it six seconds of silence.
+  The microphone stays on for a quarter of a second after the key comes up, for the last syllable.
+- **Engine:** `SFSpeechRecognizer`, forced on-device wherever the Mac supports the language
+  there (`requiresOnDeviceRecognition`); other languages go to Apple. Settings › General
+  lists the two chosen languages with where each is recognized; one that goes through Apple
+  has a button to System Settings › Keyboard, where macOS downloads a language added to
+  Dictation (an app cannot start that download on macOS 15; the newer speech API of macOS 26
+  is left for later; no speech model of our own is bundled — the user ruled that out). When a
+  recognizer fails outright rather than hearing silence, the island says so and offers the
+  same button. None of this was tried with a language that is not on this Mac.
+  No recording is written to disk.
+- **The key:** matched with its modifiers on the way down, by key code alone on the way up and
+  for repeats, because ⌃ or ⌥ is often let go first. Held 0.4 s or more: letting go ends the
+  dictation. A shorter tap leaves it listening until the next press. Esc cancels; two minutes
+  is the cap, so a lost key-up cannot leave the microphone on. The first use only asks macOS
+  for access and says "Ready" — it does not start listening after the key was let go.
+- **Where the words go:** the same rule as Translate. A text field (or a terminal) in the app
+  that was in front when the key was let go: pasted, always as one line. Anything else, or
+  another app in front by then: the island, with Copy and Paste. A password field: Copy only.
+- **The island** has a `listening` state of fixed width: the figure reads the microphone level
+  once per frame and the words are a published string, so neither re-springs the shape. The
+  figure is a dotted equalizer in the orb's style (three were drawn — `--listen-sheet` — and
+  the bars were chosen). `--island-demo N --listening` shows it with a made-up voice.
+- **Test-only:** `--speech-test FOLDER --out FILE --languages he,en` runs recordings through
+  the same recognition path; it exists only in test builds (`build.sh` refuses a release that
+  contains it), so no other program can borrow LayoutSwap's speech permission from the
+  command line.
+- **Writing into Slack, Claude and other Electron apps.** The first dictations were translated
+  and then never arrived in Claude's and Slack's message boxes: a ⌘V pressed by LayoutSwap did
+  nothing there (the same was already known for ⌘C in Slack). Dictated text is therefore typed, as Convert types (up to 400 characters;
+  longer text is pasted). Translate had the same weakness wherever it pasted — its log shows
+  "the paste did not reach the field" from before 1.4 — so in an Electron app (recognized by
+  `Electron Framework.framework` in its bundle) it now types a single line of up to 400
+  characters and sends anything else through the app's own Edit › Paste menu item; in every
+  other app it pastes as before. Typing into Claude's message box was seen to work for
+  dictation; the Translate and Convert side of this change, and the menu route, had not run
+  once when 1.4 was released. Where the field can be read, both check that the text arrived
+  and otherwise show it in the island. Typed text is seen by the app as typing, so a chat app
+  may react to it (":)" becoming an emoji, "@" opening a list).

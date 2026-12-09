@@ -36,12 +36,47 @@ func renderOrbSheet(to path: String, at seconds: Double, light: Bool = false) ->
     return writePNG(sheet, to: path)
 }
 
+/// The three listening figures, each at a quiet, a normal and a loud voice, large and at the island's size.
+@MainActor
+func renderListenSheet(to path: String) -> Bool {
+    let levels: [(String, Double)] = [("quiet", 0.08), ("speaking", 0.5), ("loud", 0.95)]
+    let sheet = VStack(alignment: .leading, spacing: 26) {
+        ForEach(Array(ListenStyle.allCases.enumerated()), id: \.offset) { n, style in
+            HStack(spacing: 22) {
+                Text("\(n + 1)").font(.system(size: 34, weight: .bold, design: .rounded)).foregroundColor(.white).frame(width: 40)
+                ForEach(levels, id: \.0) { name, level in
+                    VStack(spacing: 8) {
+                        ListeningStill(style: style, size: 130, level: level)
+                        Text(name).font(.system(size: 11)).foregroundColor(.white.opacity(0.55))
+                    }
+                }
+                VStack(alignment: .leading, spacing: 10) {              // as it sits in the island
+                    ForEach(levels, id: \.0) { _, level in
+                        HStack(spacing: 10) {
+                            ListeningStill(style: style, size: 24, level: level)
+                            Text("Listening").font(.system(size: 13, weight: .medium)).foregroundColor(.white.opacity(0.6))
+                        }
+                        .padding(.horizontal, 16).frame(height: 38)
+                        .background(Capsule().fill(Color(white: 0.0)).overlay(Capsule().stroke(Color.white.opacity(0.14))))
+                    }
+                }
+                .padding(.leading, 10)
+            }
+        }
+    }
+    .padding(30)
+    .background(Color(white: 0.07))
+    return writePNG(sheet, to: path)
+}
+
 /// Every island state, drawn over a stand-in desktop: with a notch (left) and without (right).
 @MainActor
 func renderIslandSheet(to path: String) -> Bool {
     let states: [IslandContent] = [
         .working(.reading),
         .working(.translating),
+        .listening,
+        .working(.transcribing),
         .done("Translated"),
         .result(text: "Hi Dana, thanks for the quick reply. I can meet tomorrow at ten, and I'll bring the updated plan with me.",
                 header: "Hebrew → English", canReplace: true),
@@ -96,8 +131,9 @@ func renderWindowShots(to dir: String, dark: Bool) -> Bool {
     m.layouts = all.map { LayoutChoice(id: $0.id, name: $0.name) }
     m.firstID = all.first { $0.ascii }?.id ?? ""
     m.secondID = all.first { !$0.ascii }?.id ?? ""
-    m.shortcutTitles = ["⌃R", "⌃T"]
-    m.shortcutIsDefault = [false, false]
+    m.shortcutTitles = ["⌃R", "⌃T", "⌃⌥D"]
+    m.shortcutIsDefault = [false, false, true]
+    m.speech = [SpeechPlace(id: "a", name: "Hebrew", place: 0), SpeechPlace(id: "b", name: "Russian", place: 1)]
     m.trusted = true
     m.loginOn = true
     m.provider = .claude

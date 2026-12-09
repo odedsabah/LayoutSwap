@@ -38,6 +38,8 @@ enum SettingsPane: String, CaseIterable, Identifiable {
 }
 
 struct LayoutChoice: Identifiable, Equatable { let id: String; let name: String }
+/// Where a language's speech is recognized: 0 on this Mac, 1 by Apple, 2 macOS has no recognition for it.
+struct SpeechPlace: Identifiable, Equatable { let id: String; let name: String; let place: Int }
 
 enum TestState: Equatable { case idle, running, ok(String), failed(String) }
 
@@ -51,8 +53,9 @@ final class SettingsModel: ObservableObject {
     @Published var layouts: [LayoutChoice] = []
     @Published var firstID = ""
     @Published var secondID = ""
-    @Published var shortcutTitles = ["", ""]              // 0 = Convert, 1 = Translate
-    @Published var shortcutIsDefault = [true, true]
+    @Published var shortcutTitles = ["", "", ""]          // 0 = Convert, 1 = Translate, 2 = Dictate
+    @Published var shortcutIsDefault = [true, true, true]
+    @Published var speech: [SpeechPlace] = []            // where the voice is recognized, for the two chosen languages
     @Published var recording: Int?
     @Published var shortcutProblem: String?
     @Published var loginOn = false
@@ -234,6 +237,30 @@ struct SettingsView: View {
                 footnote("Convert and Translate work between these two. Any keyboard language you have added on this Mac can be used.")
             }
 
+            if !model.speech.isEmpty {
+                Section {
+                    ForEach(model.speech) { s in
+                        LabeledContent(s.name) {
+                            switch s.place {
+                            case 0: Label("On this Mac", systemImage: "checkmark.circle.fill").foregroundColor(.green)
+                            case 1:
+                                HStack(spacing: 8) {
+                                    Text("Through Apple").foregroundColor(.secondary)
+                                    Button("Get It on This Mac…") { actions.openDictationSettings() }
+                                }
+                            default: Text("No speech recognition in macOS").foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Dictation")
+                } footer: {
+                    footnote(model.speech.contains { $0.place == 1 }
+                             ? "A language that is on this Mac is recognized here, and the sound never leaves it. For the others macOS sends the sound to Apple, which needs the internet and Dictation switched on. To get one onto this Mac, turn on Dictation in System Settings › Keyboard and add the language there; macOS downloads the languages it can recognize on the Mac."
+                             : "Speech is recognized by macOS on this Mac; the sound never leaves it.")
+                }
+            }
+
             Section {
                 Toggle("Open at login", isOn: Binding(get: { model.loginOn }, set: { actions.setLogin($0) }))
             }
@@ -266,6 +293,8 @@ struct SettingsView: View {
                             detail: "Re-types text written with the wrong keyboard.")
                 recorderRow(1, title: "Translate",
                             detail: "Replaces the text with its translation.")
+                recorderRow(2, title: "Dictate",
+                            detail: "Hold and speak: writes what you said in your other language.")
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
                     if let problem = model.shortcutProblem {
@@ -273,6 +302,8 @@ struct SettingsView: View {
                     }
                     Text("Click a shortcut, then press the keys you want: any key with ⌘, ⌃ or ⌥, or F1–F20 alone. Esc cancels.")
                     Text("Pressing Convert again right after a conversion puts the text back.")
+                    Text("Dictate: hold the shortcut while you speak and let go — or tap it, speak, and tap again. Esc cancels. "
+                         + "General shows where each language's speech is recognized.")
                 }
                 .font(.system(size: 11.5)).foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -437,8 +468,6 @@ struct SettingsView: View {
                     Button("Website") { actions.open("https://github.com/odedsabah/LayoutSwap") }
                     Button("Show Log") { actions.showLog() }
                 }
-            } footer: {
-                footnote("The thinking orb is based on thinking-orbs by Jakub Antalik (MIT licence).")
             }
         }
     }
@@ -503,6 +532,9 @@ struct WelcomeView: View {
                 Text("·").foregroundColor(.white.opacity(0.3)).padding(.horizontal, 4)
                 Keycap(text: model.shortcutTitles[1], dark: true)
                 Text("Translate").foregroundColor(.white.opacity(0.7))
+                Text("·").foregroundColor(.white.opacity(0.3)).padding(.horizontal, 4)
+                Keycap(text: model.shortcutTitles[2], dark: true)
+                Text("Dictate").foregroundColor(.white.opacity(0.7))
             }
             .font(.system(size: 13))
             .padding(.top, 20)
@@ -563,6 +595,7 @@ struct WelcomeView: View {
 final class WindowActions {
     var pickLayout: (Int, String) -> Void = { _, _ in }
     var openKeyboardSettings: () -> Void = {}
+    var openDictationSettings: () -> Void = {}
     var openAccessibility: () -> Void = {}
     var askAccessibility: () -> Void = {}
     var setLogin: (Bool) -> Void = { _ in }

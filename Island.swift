@@ -8,11 +8,12 @@
 import SwiftUI
 import AppKit
 
-enum IslandStage: Equatable { case reading, translating, updating }
+enum IslandStage: Equatable { case reading, translating, updating, transcribing }
 
 enum IslandContent: Equatable {
     case hidden
     case working(IslandStage)
+    case listening                                   // the microphone is on: a figure that moves with the voice
     case done(String)
     case result(text: String, header: String, canReplace: Bool)
     case message(text: String, symbol: String, warning: Bool, action: String?)
@@ -32,6 +33,7 @@ enum IslandContent: Equatable {
         case .done: return 2
         case .result: return 3
         case .message: return 4
+        case .listening: return 5
         }
     }
 }
@@ -41,6 +43,8 @@ final class IslandModel: ObservableObject {
     @Published var notch: CGSize = .zero             // zero: this screen has no notch
     @Published var topInset: CGFloat = 0             // without a notch: how far below the screen's top edge
     @Published var copied = false
+    @Published var heardWords = ""                   // while listening: the words recognized so far
+    @Published var replaceTitle = "Replace"
     var still = false                                // previews: draw one fixed frame
     var onReplace: () -> Void = {}
     var onCopy: () -> Void = {}
@@ -58,6 +62,7 @@ enum IslandMetrics {
     static let messageFont = NSFont.systemFont(ofSize: 13, weight: .regular)
     static let resultWidth: CGFloat = 460, messageWidth: CGFloat = 400
     static let maxResultText: CGFloat = 230
+    static let heardWidth: CGFloat = 210             // room for the words heard so far; fixed, so the island doesn't jump
 
     static func textHeight(_ text: String, _ font: NSFont, width: CGFloat) -> CGFloat {
         let box = (text as NSString).boundingRect(with: CGSize(width: width, height: 10_000),
@@ -78,6 +83,8 @@ enum IslandMetrics {
         case .working(let stage):
             let w = 18 + 24 + 10 + textWidth(statusText(stage), statusFont) + 22
             return CGSize(width: max(w, notch.width + 36), height: 42)
+        case .listening:
+            return CGSize(width: max(18 + 28 + 10 + heardWidth + 22, notch.width + 36), height: 42)
         case .done(let text):
             let w = 18 + 20 + 9 + textWidth(text, statusFont) + 22
             return CGSize(width: max(w, notch.width + 36), height: 42)
@@ -101,6 +108,7 @@ enum IslandMetrics {
         case .reading: return "Reading"
         case .translating: return "Translating"
         case .updating: return "Updating"
+        case .transcribing: return "Transcribing"
         }
     }
 }
@@ -264,6 +272,15 @@ struct IslandView: View {
             .frame(height: 42)
             .id("working")
             .transition(.blurFade)
+        case .listening:
+            HStack(spacing: 10) {
+                if model.still { ListeningStill(style: .current, size: 28, level: 0.6) }
+                else { ListeningOrb(size: 28, probed: true) }
+                heard
+            }
+            .frame(height: 42)
+            .id("listening")
+            .transition(.blurFade)
         case .done(let text):
             HStack(spacing: 9) {
                 Image(systemName: "checkmark.circle.fill")
@@ -279,6 +296,22 @@ struct IslandView: View {
             result(text, header, canReplace).id("result").transition(.blurFade)
         case .message(let text, let symbol, let warning, let action):
             message(text, symbol, warning, action).id("message").transition(.blurFade)
+        }
+    }
+
+    /// While listening: "Listening" until the first words arrive, then the end of what was heard.
+    @ViewBuilder private var heard: some View {
+        let words = model.heardWords
+        if words.isEmpty {
+            ShimmerText(text: "Listening", still: model.still)
+                .frame(width: IslandMetrics.heardWidth, alignment: .leading)
+        } else {
+            let rtl = isRightToLeft(words)
+            Text(words)
+                .font(.system(size: 13, weight: .medium)).foregroundColor(.white.opacity(0.9))
+                .lineLimit(1).truncationMode(.head)
+                .environment(\.layoutDirection, rtl ? .rightToLeft : .leftToRight)
+                .frame(width: IslandMetrics.heardWidth, alignment: rtl ? .trailing : .leading)
         }
     }
 
@@ -315,7 +348,7 @@ struct IslandView: View {
             HStack(spacing: 8) {
                 Spacer()
                 if canReplace {
-                    Button("Replace") { model.onReplace() }.buttonStyle(IslandButton())
+                    Button(model.replaceTitle) { model.onReplace() }.buttonStyle(IslandButton())
                 }
                 Button {
                     model.onCopy()
@@ -410,9 +443,23 @@ final class Island {
 
     func done(_ text: String) { onMain { self.set(.done(text), hideAfter: 1.25) } }
 
-    func result(_ text: String, header: String, canReplace: Bool, onReplace: @escaping () -> Void = {}) {
+    /// The microphone is on. `heard` then shows the words as they are recognized.
+    func listening() {
+        onMain {
+            self.model.heardWords = ""
+            self.set(.listening, hideAfter: nil)
+        }
+    }
+
+    func heard(_ words: String) {
+        onMain { if self.model.content == .listening, self.model.heardWords != words { self.model.heardWords = words } }
+    }
+
+    func result(_ text: String, header: String, canReplace: Bool, replaceTitle: String = "Replace",
+                onReplace: @escaping () -> Void = {}) {
         onMain {
             self.model.copied = false
+            self.model.replaceTitle = replaceTitle
             self.model.onReplace = { [weak self] in self?.dismiss(); onReplace() }
             self.model.onCopy = { [weak self] in
                 let pb = NSPasteboard.general
@@ -453,6 +500,7 @@ final class Island {
         hideTimer?.cancel(); hideTimer = nil
         closeTimer?.cancel(); closeTimer = nil
         if case .working = content { FrameProbe.shared.start() }
+        else if content == .listening { FrameProbe.shared.start() }
         else if let report = FrameProbe.shared.stop() { log("island: orb \(report)") }
 
         if content == .hidden {
