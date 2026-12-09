@@ -286,7 +286,7 @@ struct IslandView: View {
         if model.still {
             OrbStill(mode: stage == .reading ? .wave : .ribbon, size: 24, seconds: 1.4)
         } else {
-            OrbView(size: 24)             // starts on a random figure each time, then keeps changing
+            OrbView(size: 24, probed: true)   // starts on a random figure each time, then keeps changing
         }
     }
 
@@ -452,6 +452,8 @@ final class Island {
     private func set(_ content: IslandContent, hideAfter: TimeInterval?) {
         hideTimer?.cancel(); hideTimer = nil
         closeTimer?.cancel(); closeTimer = nil
+        if case .working = content { FrameProbe.shared.start() }
+        else if let report = FrameProbe.shared.stop() { log("island: orb \(report)") }
 
         if content == .hidden {
             guard let panel, panel.isVisible else { return }

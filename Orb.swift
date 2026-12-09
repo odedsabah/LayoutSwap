@@ -510,6 +510,55 @@ enum OrbOrder {
     }
 }
 
+/// Counts the island orb's frames while it is working, so the log can say whether the animation
+/// ran smoothly — and, if not, whether the main thread was held up or the frames were just slow.
+final class FrameProbe {
+    static let shared = FrameProbe()
+    private var running = false
+    private var first = 0.0, last = 0.0, frames = 0, longest = 0.0, late = 0, slowest = 0.0, paintTotal = 0.0
+    private var stall = 0.0                              // longest wait for the main thread
+    private var pinger: DispatchSourceTimer?
+
+    /// Main thread.
+    func start() {
+        guard !running else { return }
+        running = true
+        (first, last, frames, longest, late, slowest, paintTotal, stall) = (0, 0, 0, 0, 0, 0, 0, 0)
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(20))
+        timer.setEventHandler { [weak self] in
+            let asked = CACurrentMediaTime()
+            DispatchQueue.main.async { if let self, self.running { self.stall = max(self.stall, CACurrentMediaTime() - asked) } }
+        }
+        timer.resume()
+        pinger = timer
+    }
+
+    /// Main thread, once per frame drawn.
+    func frame(paintTook: Double) {
+        guard running else { return }
+        let now = CACurrentMediaTime()
+        if frames == 0 { first = now } else {
+            let gap = now - last
+            longest = max(longest, gap)
+            if gap > 0.05 { late += 1 }
+        }
+        last = now; frames += 1; slowest = max(slowest, paintTook); paintTotal += paintTook
+    }
+
+    /// Main thread. A line for the log, or nil if there was nothing to measure.
+    func stop() -> String? {
+        guard running else { return nil }
+        running = false
+        pinger?.cancel(); pinger = nil
+        guard frames > 1, last > first else { return frames == 0 ? "no frames drawn" : nil }
+        func ms(_ v: Double) -> String { String(format: "%.0f ms", v * 1000) }
+        return "\(frames) frames in \(String(format: "%.1f", last - first)) s (\(String(format: "%.0f", Double(frames - 1) / (last - first))) a second), "
+            + "longest gap \(ms(longest)), \(late) gaps over 50 ms, drawing a frame took \(String(format: "%.1f", paintTotal / Double(frames) * 1000)) ms "
+            + "(slowest \(ms(slowest))), main thread held up for at most \(ms(stall))"
+    }
+}
+
 /// One order of figures per orb on screen, chosen when the orb first appears.
 final class OrbDeck: ObservableObject {
     let order = OrbOrder.next()
@@ -522,6 +571,8 @@ struct OrbView: View {
     var size: CGFloat = 64
     var speed: Double = 1.6
     var ink: OrbInk = .onDark
+    var probed = false                                   // the island's orb reports its frames to FrameProbe
+    var paused = false                                   // stands still: for a window that can't be seen
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var began = Date()
@@ -541,7 +592,7 @@ struct OrbView: View {
                     drawOrb(&ctx, mode: mode ?? order.first ?? .globe, size: Double(size), seconds: 0.6, ink: ink)
                 }
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 60)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 60, paused: paused)) { timeline in
                     Canvas { ctx, _ in paint(&ctx, at: timeline.date) }
                 }
             }
@@ -557,6 +608,8 @@ struct OrbView: View {
     }
 
     private func paint(_ ctx: inout GraphicsContext, at date: Date) {
+        let paintBegan = CACurrentMediaTime()
+        defer { if probed { FrameProbe.shared.frame(paintTook: CACurrentMediaTime() - paintBegan) } }
         let t = date.timeIntervalSince(began), s = Double(size)
         func pair(_ out: OrbMode, _ into: OrbMode, _ k: Double) {
             drawOrb(&ctx, mode: out, size: s, seconds: t, speed: speed, ink: ink, opacity: 1 - k, scale: 1 + 0.05 * k)

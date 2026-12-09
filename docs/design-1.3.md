@@ -205,3 +205,18 @@ Decided during the build:
 - **The instructions say more plainly what to translate.** A notice that mentions a setting or
   a file name was often given back untranslated because it looked like code.
 - **The log is written under a lock.** Lines from two threads could overwrite each other.
+
+### 1.3.2
+
+- **The island stuttered after Settings had been opened once.** A closed or minimized window
+  keeps its SwiftUI views, and the orb in it went on asking to be drawn. With no surface to
+  draw into, SwiftUI waited on the main thread for one, frame after frame: the island's own
+  animation fell to about 22 frames a second and the app used a few percent of a processor
+  while idle, until it was quit. Two changes: a window that closes is let go of (opening it
+  again builds a new one, at the place the old one was), and an orb in a window that cannot
+  be seen stands still (the window's occlusion state pauses its timeline).
+- **The log says how the orb ran.** After each run: frames drawn, the longest gap between two
+  frames, and the longest the main thread was held up. `--island-demo SECONDS` shows the
+  working island and prints the same line; with `--closed-settings` (and `--minimize`,
+  `--keep-open`, `--reopen`, `--pane NAME`) or `--closed-welcome` it first opens and closes
+  that window, which is how the stutter was reproduced.

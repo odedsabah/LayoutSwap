@@ -1823,6 +1823,39 @@ if let dir = arg("--icon") {                         // the app icon as an .icon
 if let path = arg("--icon-choices") {                // the icon candidates side by side
     exit(MainActor.assumeIsolated { renderIconChoices(to: path) } ? 0 : 1)
 }
+if let secs = arg("--island-demo") {                 // show the working island for a few seconds and report how smoothly it drew
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let length = Double(secs) ?? 4
+    // --closed-settings / --closed-welcome: first open that window and close it again, as a user would have.
+    var before = 0.0
+    let demoWindows = Windows()
+    if args.contains("--closed-settings") || args.contains("--closed-welcome") {
+        before = 2.5
+        let w = args.contains("--closed-welcome") ? demoWindows.welcomeWindow() : demoWindows.settingsWindow()
+        if let pane = arg("--pane").flatMap(SettingsPane.init(rawValue:)) { demoWindows.model.pane = pane }
+        w.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if args.contains("--minimize") { w.miniaturize(nil) } else if !args.contains("--keep-open") { w.close() }
+            if args.contains("--reopen") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    if args.contains("--minimize") { w.deminiaturize(nil) } else { demoWindows.settingsWindow().orderFrontRegardless() }
+                }
+            }
+        }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + before) {
+        Island.shared.working(.translating)
+        DispatchQueue.main.asyncAfter(deadline: .now() + length) {
+            let report = FrameProbe.shared.stop() ?? "nothing measured"
+            print(report); log("island demo: \(report)")
+            if before > 0 { print("orbs moving: settings \(demoWindows.model.settingsSeen), welcome \(demoWindows.model.welcomeSeen)") }
+            Island.shared.dismiss()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { exit(0) }
+        }
+    }
+    app.run()
+}
 if let dir = arg("--window-shots") {                 // pictures of the Settings and Welcome windows
     exit(MainActor.assumeIsolated { renderWindowShots(to: dir, dark: args.contains("--dark")) } ? 0 : 1)
 }

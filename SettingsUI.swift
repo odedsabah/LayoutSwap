@@ -45,6 +45,9 @@ enum TestState: Equatable { case idle, running, ok(String), failed(String) }
 
 final class SettingsModel: ObservableObject {
     @Published var pane: SettingsPane = .general
+    /// False while the window can't be seen (minimized, covered, on another desktop): its orbs stand still.
+    @Published var settingsSeen = true
+    @Published var welcomeSeen = true
     @Published var layouts: [LayoutChoice] = []
     @Published var firstID = ""
     @Published var secondID = ""
@@ -124,8 +127,9 @@ private struct Keycap: View {
 /// The orb in the colour that suits the window: light dots on dark, dark dots on light.
 private struct ThemedOrb: View {
     var size: CGFloat
+    var paused = false
     @Environment(\.colorScheme) private var scheme
-    var body: some View { OrbView(size: size, ink: scheme == .dark ? .onDark : .onLight) }
+    var body: some View { OrbView(size: size, ink: scheme == .dark ? .onDark : .onLight, paused: paused) }
 }
 
 // MARK: - Settings window
@@ -150,7 +154,7 @@ struct SettingsView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 9) {
-                ThemedOrb(size: 30)
+                ThemedOrb(size: 30, paused: !model.settingsSeen)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(appName).font(.system(size: 13, weight: .semibold))
                     Text("Version" + " " + appVersion).font(.system(size: 11)).foregroundColor(.secondary)
@@ -398,7 +402,7 @@ struct SettingsView: View {
         Form {
             Section {
                 HStack(spacing: 18) {
-                    ThemedOrb(size: 84)
+                    ThemedOrb(size: 84, paused: !model.settingsSeen)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(appName).font(.system(size: 22, weight: .semibold))
                         Text("Version" + " " + appVersion).foregroundColor(.secondary)
@@ -465,7 +469,7 @@ struct WelcomeView: View {
                 RadialGradient(colors: [Color(red: 0.35, green: 0.42, blue: 1).opacity(0.28), .clear],
                                center: .center, startRadius: 4, endRadius: 150)
                     .frame(width: 320, height: 230)
-                OrbView(size: 150)
+                OrbView(size: 150, paused: !model.welcomeSeen)
             }
             .frame(height: 196)
             .padding(.top, 26)
@@ -587,6 +591,7 @@ final class Windows: NSObject, NSWindowDelegate {
     private(set) var welcome: NSWindow?
     private var poll: Timer?
     private var cameFrom: NSRunningApplication?
+    private var lastOrigin: [String: NSPoint] = [:]      // where each window was when it was closed
     /// Called about once a second while a window is open, and whenever one opens.
     var refresh: () -> Void = {}
     var onWelcomeClosed: () -> Void = {}
@@ -609,6 +614,7 @@ final class Windows: NSObject, NSWindowDelegate {
         w.contentView = host
         w.setContentSize(size)                       // the view fills the whole window, title bar included
         w.center()
+        if let origin = lastOrigin[title] { w.setFrameOrigin(origin) }
         w.delegate = self
         return w
     }
@@ -620,6 +626,8 @@ final class Windows: NSObject, NSWindowDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
+        if w === settings { model.settingsSeen = true }
+        if w === welcome { model.welcomeSeen = true }
         if poll == nil {
             poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
         }
@@ -654,13 +662,33 @@ final class Windows: NSObject, NSWindowDelegate {
         guard let w = note.object as? NSWindow else { return }
         if w === welcome { onWelcomeClosed() }
         if w === settings { actions.stopRecording(); model.notice = nil; model.replacingKey = false; model.keyDraft = ""; onSettingsClosed() }
+        lastOrigin[w.title] = w.frame.origin
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.settings?.isVisible != true, self.welcome?.isVisible != true else { return }
+            guard let self else { return }
+            // A closed window keeps its views, and SwiftUI goes on drawing the orb in them: on the
+            // main thread, many times a second, which made the island stutter for as long as the
+            // app ran. Let go of the window; opening it again builds a new one.
+            if !w.isVisible {
+                if w === self.settings { self.settings = nil }
+                if w === self.welcome { self.welcome = nil }
+                w.delegate = nil
+                w.contentView = nil
+            }
+            guard self.settings?.isVisible != true, self.welcome?.isVisible != true else { return }
             self.poll?.invalidate(); self.poll = nil
             // No window left: give the keyboard back to the app the user came from.
             if NSApp.isActive, let back = self.cameFrom, !back.isTerminated { back.activate() }
             self.cameFrom = nil
         }
+    }
+
+    /// An orb in a window nobody can see must not go on drawing: SwiftUI then waits, on the main
+    /// thread, for a surface the window server never gives, and everything else stutters.
+    func windowDidChangeOcclusionState(_ note: Notification) {
+        guard let w = note.object as? NSWindow else { return }
+        let seen = w.occlusionState.contains(.visible)
+        if w === settings, model.settingsSeen != seen { model.settingsSeen = seen }
+        if w === welcome, model.welcomeSeen != seen { model.welcomeSeen = seen }
     }
 
     func windowDidResignKey(_ note: Notification) {

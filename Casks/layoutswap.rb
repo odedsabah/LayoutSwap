@@ -1,6 +1,6 @@
 cask "layoutswap" do
-  version "1.3.1"
-  sha256 "6352ffac30fa5a514622d866e4807e3acf88ae7585db9e36ccf7e03f37af7bc4"
+  version "1.3.2"
+  sha256 "155b9ba375be772a1883f762da69619426343d2a5588c6f29947753beb2cba47"
 
   url "https://github.com/odedsabah/LayoutSwap/releases/download/v#{version}/LayoutSwap.zip"
   name "LayoutSwap"
