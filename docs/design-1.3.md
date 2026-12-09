@@ -290,3 +290,13 @@ translation into the other one is written where the cursor is.
   once when 1.4 was released. Where the field can be read, both check that the text arrived
   and otherwise show it in the island. Typed text is seen by the app as typing, so a chat app
   may react to it (":)" becoming an emoji, "@" opening a list).
+- **A selection the terminal does not know about (after 1.4).** Claude Code in its full-screen
+  mode (`"tui": "fullscreen"`) takes the mouse for itself: what is selected exists inside the
+  program, the terminal has nothing selected, and a ⌘C pressed in VS Code's terminal pane copies
+  nothing — Translate found "nothing before the cursor" nine times in a row. Such programs copy
+  the selection themselves when the mouse is let go (so do tmux and terminals set to copy on
+  select). The key recorder now also sees the mouse being released: a clipboard that changes
+  within 0.6 s of it is remembered as what was just selected, until the next click or key or
+  until the clipboard changes again, and only for the app that was in front. Translate uses it
+  when copying gives nothing. LayoutSwap's own clipboard changes are never taken for it.
+

@@ -418,6 +418,10 @@ func selectedTextViaAX() -> String? {
     return t
 }
 
+/// The clipboard's change count after LayoutSwap last put something on it or put the user's own
+/// content back — so that its own changes are never taken for something the user just copied.
+var ownClipboardCount = -1
+
 /// Whether an app is built on Electron (Slack, Claude, VS Code…). In Slack and Claude a ⌘C or ⌘V that
 /// LayoutSwap presses was seen to do nothing, so these apps are written to in other ways.
 func isElectron(_ app: NSRunningApplication?) -> Bool {
@@ -474,7 +478,7 @@ func grabSelection(_ ctx: KeyboardContext) -> String? {
         }
     }
     let changed = pb.changeCount != before
-    if changed { pb.clearContents(); if !saved.isEmpty { pb.writeObjects(saved) } }
+    if changed { pb.clearContents(); if !saved.isEmpty { pb.writeObjects(saved) }; ownClipboardCount = pb.changeCount }
     if !ctx.currentIsAscii { DispatchQueue.main.async { _ = TISSelectInputSource(ctx.current) } }
     log("selection: ⌘C in \(app): clipboard \(changed ? "changed" : "unchanged"), \(text?.count ?? 0) chars")
     guard let t = text, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -862,6 +866,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var dictateCap: Timer?
     /// The language spoken last time ("he"): it listens live next time.
     var lastSpoken = defaults.string(forKey: Key.lastSpoken)
+    var clipAtMouseDown = NSPasteboard.general.changeCount
+    var mouseUpAt = Date.distantPast
+    var copiedBySelecting: (count: Int, pid: pid_t)?
     /// True while the "Change Shortcut" window is waiting for a key combination.
     var recordingShortcut = false
 
@@ -1372,7 +1379,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Key recorder + shortcut
 
     func startKeyRecorder() {
-        let types: [CGEventType] = [.keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let types: [CGEventType] = [.keyDown, .keyUp, .leftMouseDown, .leftMouseUp, .rightMouseDown, .otherMouseDown]
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         let me = Unmanaged.passUnretained(self).toOpaque()
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
@@ -1398,6 +1405,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 return nil                                   // swallow it so the app doesn't also act on it
             }
+            if type == .leftMouseUp { app.mouseReleased(event); return Unmanaged.passUnretained(event) }
             app.record(type, event)
             return Unmanaged.passUnretained(event)
         }, userInfo: me)
@@ -1420,6 +1428,42 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return nil
     }
 
+    /// Some programs keep the selection to themselves and copy it when the mouse is let go: Claude
+    /// Code in its full-screen mode inside a terminal, tmux, terminals set to copy on select. The
+    /// terminal then has nothing selected, and ⌘C copies nothing. So a clipboard that changes
+    /// right as the mouse is released is remembered as "what was just selected" — until the next
+    /// click or key, or until the clipboard changes again.
+    func mouseReleased(_ event: CGEvent) {
+        guard event.getIntegerValueField(.eventSourceUserData) != syntheticMarker,
+              !Island.shared.screenFrame().insetBy(dx: -4, dy: -4).contains(NSEvent.mouseLocation),
+              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        let from = clipAtMouseDown
+        mouseUpAt = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, self.clipAtMouseDown == from else { return }
+            let now = NSPasteboard.general.changeCount
+            if now != from, now != ownClipboardCount { self.copiedBySelecting = (now, pid) }
+        }
+    }
+
+    /// The text a program copied by itself when the user selected it with the mouse, if that is
+    /// still what the clipboard holds and nothing was clicked or typed since. Call off the main thread.
+    func copiedOnSelect() -> String? {
+        let text: String? = DispatchQueue.main.sync {
+            let pb = NSPasteboard.general
+            guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+            if let c = copiedBySelecting { return c.count == pb.changeCount && c.pid == pid ? pb.string(forType: .string) : nil }
+            // Asked for within a moment of letting the mouse go: the check above has not run yet.
+            if Date().timeIntervalSince(mouseUpAt) < 0.6, pb.changeCount != clipAtMouseDown, pb.changeCount != ownClipboardCount {
+                return pb.string(forType: .string)
+            }
+            return nil
+        }
+        guard let t = text, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        log("selection: \(t.count) chars that the app copied by itself when they were selected")
+        return t
+    }
+
     func record(_ type: CGEventType, _ event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
@@ -1427,7 +1471,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if event.getIntegerValueField(.eventSourceUserData) == syntheticMarker || type == .keyUp { return }
         undo = nil
-        guard type == .keyDown else { typed.removeAll(); return }          // mouse click
+        copiedBySelecting = nil                                            // a click or a key drops such a selection
+        guard type == .keyDown else {                                      // mouse click
+            typed.removeAll()
+            clipAtMouseDown = NSPasteboard.general.changeCount
+            return
+        }
         if NSApp.isActive { typed.removeAll(); return }                   // our own windows (the API key field): never kept
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         let flags = event.flags
@@ -1533,7 +1582,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let frontApp = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let pb = NSPasteboard.general
         let saved = snapshot(pb)
-        func restoreClipboard() { pb.clearContents(); if !saved.isEmpty { pb.writeObjects(saved) } }
+        func restoreClipboard() { pb.clearContents(); if !saved.isEmpty { pb.writeObjects(saved) }; ownClipboardCount = pb.changeCount }
 
         // ⌘C / ⌘V are only recognised reliably under a Latin layout: switch to one for a moment.
         let wasAscii = ctx.currentIsAscii
@@ -1687,7 +1736,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var picked: FieldRead?
             var field: (el: AXUIElement, singleLine: Bool)?
             if inTerminal {
-                selection = grabSelection(ctx)
+                selection = grabSelection(ctx) ?? copiedOnSelect()
             } else {
                 enableAppAccessibility()
                 switch focusedField() {
@@ -1704,7 +1753,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         if debugTargetPID == nil, case .failure(.empty) = readField(el) {
                             log("translate: nothing before the cursor in \(front?.bundleIdentifier ?? "?") "
                                 + "(\(describeElement(el))) — looking for a selection outside the field")
-                            if let t = grabSelection(ctx) { selection = t; selectionOutsideField = true }
+                            if let t = grabSelection(ctx) ?? copiedOnSelect() { selection = t; selectionOutsideField = true }
                             else { field = (el, singleLine) }
                         } else { field = (el, singleLine) }
                     }
@@ -1714,12 +1763,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     #if DEBUG
                     if debugTargetPID != nil { log("field: focus is on \(what); a background test never presses keys"); return }
                     #endif
-                    selection = grabSelection(ctx)
+                    selection = grabSelection(ctx) ?? copiedOnSelect()
                 case .none:
                     #if DEBUG
                     if debugTargetPID != nil { log("field: nothing has focus; a background test never presses keys"); return }
                     #endif
-                    selection = grabSelection(ctx)
+                    selection = grabSelection(ctx) ?? copiedOnSelect()
                 }
             }
 
@@ -1876,6 +1925,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         usleep(350_000)
         if pb.changeCount == ours { pb.clearContents(); if !saved.isEmpty { pb.writeObjects(saved) } }
+        ownClipboardCount = pb.changeCount
         if !byMenu, !ctx.currentIsAscii { DispatchQueue.main.async { _ = TISSelectInputSource(ctx.current) } }
         return byMenu ? "pasted by the app's menu" : "pasted"
     }
